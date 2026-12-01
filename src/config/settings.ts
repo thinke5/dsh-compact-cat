@@ -26,7 +26,14 @@ export function pluginConfig(config: ConfigSource = {}): PluginConfig {
   return {
     takeoverPresets: flag(config?.takeoverPresets, PLUGIN_DEFAULTS.takeoverPresets),
     inspectorEnabled: flag(config?.inspectorEnabled, PLUGIN_DEFAULTS.inspectorEnabled),
+    recentTurns: count(config?.recentTurns, PLUGIN_DEFAULTS.recentTurns),
   };
+}
+
+function count(value: unknown, fallback: number): number {
+  const current = plain(value);
+  if (typeof current !== "number" || !Number.isFinite(current) || current < 1) return fallback;
+  return Math.floor(current);
 }
 
 function flag(value: unknown, fallback: boolean): boolean {

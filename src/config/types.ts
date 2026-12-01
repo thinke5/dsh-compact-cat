@@ -9,4 +9,6 @@ export interface PluginConfig {
   takeoverPresets: boolean;
   /** 是否显示压缩检查侧栏。 */
   inspectorEnabled: boolean;
+  /** 首屏加载最近多少轮；更早的轮次按需加载。 */
+  recentTurns: number;
 }

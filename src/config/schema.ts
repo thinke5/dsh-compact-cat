@@ -21,5 +21,10 @@ export function configSchema(z: any, stockSchema?: any) {
       .default(PLUGIN_DEFAULTS.inspectorEnabled)
       .description("显示压缩检查侧栏；不影响压缩本身。")
       .volatile(),
+    recentTurns: z
+      .number()
+      .default(PLUGIN_DEFAULTS.recentTurns)
+      .description("压缩轨迹首屏加载最近多少轮；更早的轮次在界面上按需加载。")
+      .volatile(),
   });
 }

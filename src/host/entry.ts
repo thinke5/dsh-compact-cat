@@ -6,6 +6,8 @@ const NOT_TAKEOVER = "spine: 压缩猫未接管，改用原版压缩。";
  */
 import { loadCompactionBasic, loadSchema } from "./adapter.js";
 import { configSchema, hostConfig, pluginConfig } from "../config/index.js";
+import { createStore } from "./store.js";
+import { installRoutes } from "./routes.js";
 
 let Engine: any = null;
 let Stock: any = null;
@@ -38,11 +40,26 @@ function toError(error: unknown): Error {
 }
 
 export default class CompactCatEntry {
+  /** webServer 与 connection 是可选能力：缺失时轨迹路由不注册，其余功能照常。 */
   static inject = ["llm", "tokenMeter", "sessions"];
   static Config = Schema ?? Stock?.Config ?? Engine?.Config;
 
   constructor(ctx: any, config: any) {
     const settings = pluginConfig(config);
+    // 轨迹取数只读，独立于压缩引擎：引擎不可用时侧栏仍能看上下文。
+    if (settings.inspectorEnabled) {
+      try {
+        const store = createStore(ctx, { recentTurns: settings.recentTurns });
+        const dispose = installRoutes(
+          { webServer: ctx.webServer, connection: ctx.connection },
+          store,
+          settings.recentTurns,
+        );
+        ctx.effect(() => dispose, "compact-cat: trajectory routes");
+      } catch (error) {
+        ctx.logger?.warn?.(`spine: 轨迹路由未注册：${toError(error).message}`);
+      }
+    }
     const reason = loadError?.message ?? "engine missing";
     if (!Engine) {
       ctx.logger?.warn?.(NOT_TAKEOVER + reason);

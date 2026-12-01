@@ -1,0 +1,551 @@
+/**
+ * 把会话事件投影成“轮次 → 工具 / 注入 → 子调用”的上下文树。
+ * 纯函数：不读时钟、不访问磁盘、不做任何压缩；同样的输入永远得到同样的输出。
+ *
+ * 口径：
+ * - 进入模型可见上下文的是消息事件（system/user/developer/assistant、tool/result）与工具调用事件
+ *   （tool/call、tool/ptc-dispatch）；job 等纯信息事件只留在日志里。
+ * - 带 `surfaceOp: replace` 的工件把被替换的原始工件从模型可见视图中移除，原文仍留在日志里。
+ * - 本轮第 1 个 step 内的 surface 工件计入“起点可见”（系统提示词 + 工具 schema + 历史），
+ *   之后 step 的工件计入“本轮新增”。
+ */
+import { textOf, blocksOf, messageOf, oneLine, isReplace, replaceRange, data, type RawEvent, type RawMessage } from "./events.js";
+import { estimateMessage, estimateText, estimateToolCall } from "./estimate.js";
+import type {
+  ContextItem,
+  Decision,
+  ItemDecision,
+  ShadowedSegment,
+  SystemCost,
+  TokenCount,
+  TrajectorySnapshot,
+  TurnNode,
+} from "./types.js";
+
+export interface ProjectOptions {
+  /** 只保留最近 N 轮；其余在首屏之前，通过“加载更早”再取。 */
+  recentTurns?: number;
+  /** 每条消息的宿主计量（事件 seq → token），有则替代估算。 */
+  meter?: ReadonlyMap<number, number>;
+}
+
+const SURFACE_TYPES = new Set([
+  "system/message",
+  "user/message",
+  "developer/message",
+  "assistant/message",
+  "tool/call",
+  "tool/result",
+  "tool/ptc-dispatch",
+]);
+
+/** 骨架阶段的唯一策略：一期不压缩任何条目，全部记为 defer。 */
+export const NOOP_POLICY = "noop/keep";
+const NOOP_DECISION: Decision = { action: "defer", reason: "一期未启用压缩" };
+
+export function decide(): ItemDecision {
+  return { policy: NOOP_POLICY, decision: NOOP_DECISION };
+}
+
+interface TurnState {
+  turn: number;
+  items: ContextItem[];
+  firstStep: number | undefined;
+  sawUser: boolean;
+}
+
+interface CallState {
+  item: ContextItem;
+  turn: number;
+  children: Map<string, ContextItem>;
+}
+
+/** replace 事件会把目标工件从模型可见视图中移除。 */
+function replacedSeqs(events: readonly RawEvent[]): Set<number> {
+  const targets = new Set<number>();
+  for (const event of events) {
+    const range = replaceRange(event);
+    if (range === undefined) continue;
+    for (let seq = range.start; seq <= range.end; seq += 1) targets.add(seq);
+  }
+  return targets;
+}
+
+function turnOf(event: RawEvent, current: number): number {
+  const value = data(event).turn;
+  return typeof value === "number" ? value : current;
+}
+
+/** 最近一次 request/header 的工具 schema 成本。 */
+function toolsOf(events: readonly RawEvent[]): { name: string; tokens: number }[] {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (!event || event.type !== "request/header") continue;
+    const header = data(event).header as Record<string, unknown> | undefined;
+    const tools = header?.tools;
+    if (!Array.isArray(tools)) return [];
+    return tools.flatMap((tool) => {
+      const record = tool as Record<string, unknown>;
+      const name = typeof record.name === "string" ? record.name : undefined;
+      if (name === undefined) return [];
+      const description = typeof record.description === "string" ? record.description : "";
+      const schema = JSON.stringify(record.parameters ?? record.inputSchema ?? {});
+      return [{ name, tokens: estimateToolCall(name, description + schema) }];
+    });
+  }
+  return [];
+}
+
+function titleOf(events: readonly RawEvent[]): string | undefined {
+  let title: string | undefined;
+  for (const event of events) {
+    if (event.type !== "session/title") continue;
+    const value = data(event).title;
+    if (typeof value === "string" && value.length > 0) title = value;
+  }
+  return title;
+}
+
+function metaOf(events: readonly RawEvent[]): TrajectorySnapshot["session"] {
+  let provider: string | undefined;
+  let model: string | undefined;
+  let contextWindow: number | undefined;
+  for (const event of events) {
+    if (event.type !== "request/context") continue;
+    const payload = data(event);
+    if (typeof payload.provider === "string") provider = payload.provider;
+    if (typeof payload.model === "string") model = payload.model;
+    if (typeof payload.contextWindow === "number") contextWindow = payload.contextWindow;
+  }
+  return { id: "", title: titleOf(events) ?? "", provider, model, contextWindow };
+}
+
+function tokensOf(event: RawEvent, meter: ProjectOptions["meter"]): TokenCount {
+  const measured = meter?.get(event.seq);
+  if (measured !== undefined) return { input: measured, output: 0 };
+  const message = messageOf(event);
+  const text = textOf(message);
+  const calls = blocksOf(message).filter((block) => block.type === "tool-call");
+  const callTokens = calls.reduce(
+    (sum, block) => sum + estimateToolCall(block.name ?? "", block.arguments ?? ""),
+    0,
+  );
+  return { input: callTokens + (text.length > 0 ? estimateMessage(text) : 0), output: 0 };
+}
+
+function sum(tokens: TokenCount): number {
+  return tokens.input + tokens.output;
+}
+
+/** 一个工件在树上的定位：它属于哪个调用、哪个子调用。 */
+interface Placement {
+  callId?: string;
+  subCallId?: string;
+}
+
+function placementOf(event: RawEvent): Placement {
+  const payload = data(event);
+  if (event.type === "tool/call") {
+    return typeof payload.callId === "string" ? { callId: payload.callId } : {};
+  }
+  if (event.type === "tool/result") {
+    // tool/result 把接口包在 message 里，调用号记在 message.source.callId / message.toolCallId。
+    const message = messageOf(event) as (RawMessage & { source?: { callId?: string } }) | undefined;
+    const callId = payload.toolCallId ?? message?.toolCallId ?? message?.source?.callId;
+    return typeof callId === "string" ? { callId } : {};
+  }
+  if (event.type === "tool/ptc-dispatch") {
+    const root = typeof payload.rootCallId === "string" ? payload.rootCallId : undefined;
+    const parent = typeof payload.parentCallId === "string" ? payload.parentCallId : root;
+    const sub = typeof payload.subCallId === "string" ? payload.subCallId : undefined;
+    return { callId: parent ?? root, subCallId: sub };
+  }
+  return {};
+}
+
+function callArguments(event: RawEvent): string {
+  const payload = data(event);
+  const args = payload.arguments;
+  if (typeof args === "string") return args;
+  return args === undefined ? "" : JSON.stringify(args);
+}
+
+/** 从调用参数里取出一行签名：run_code 用 description，其余用路径或命令。 */
+function describeCall(tool: string, args: string): string {
+  let parsed: Record<string, unknown> | undefined;
+  try {
+    const value: unknown = JSON.parse(args);
+    parsed = value && typeof value === "object" ? (value as Record<string, unknown>) : undefined;
+  } catch {
+    parsed = undefined;
+  }
+  const pick = (key: string): string | undefined => {
+    const value = parsed?.[key];
+    return typeof value === "string" && value.length > 0 ? value : undefined;
+  };
+  return pick("description") ?? pick("file_path") ?? pick("path") ?? pick("command") ?? pick("pattern") ?? tool;
+}
+
+function labelOf(tool: string, args: string): string {
+  const described = describeCall(tool, args);
+  return described === tool ? tool : `${tool} ${described}`;
+}
+
+function userLabel(text: string): string {
+  return oneLine(text, 60);
+}
+
+/** 注入消息的短标签：从 source.kind 或内容前缀推断。 */
+function injectLabel(event: RawEvent, text: string): { kind: string; label: string } {
+  const source = messageOf(event)?.source;
+  const kind = typeof source?.kind === "string" ? source.kind : "inject";
+  const known: Record<string, string> = {
+    "agent-instructions": "AGENTS.md 工作区指令",
+    "runtime-context": "运行环境快照",
+    "skill-catalog": "可用技能",
+    "time-context": "时间上下文",
+    "subagent-result": "子 agent 结果",
+  };
+  return { kind, label: known[kind] ?? `${kind} · ${oneLine(text, 24)}` };
+}
+
+interface BuildState {
+  events: readonly RawEvent[];
+  replaced: Set<number>;
+  meter: ProjectOptions["meter"];
+  calls: Map<string, CallState>;
+  turns: Map<number, TurnState>;
+  order: number[];
+  compactions: number;
+  calls_count: number;
+  subs_count: number;
+}
+
+function ensureTurn(state: BuildState, turn: number): TurnState {
+  const existing = state.turns.get(turn);
+  if (existing) return existing;
+  const created: TurnState = { turn, items: [], firstStep: undefined, sawUser: false };
+  state.turns.set(turn, created);
+  state.order.push(turn);
+  return created;
+}
+
+function findCall(state: BuildState, turn: TurnState, callId: string): CallState | undefined {
+  const found = state.calls.get(callId);
+  if (found && found.turn === turn.turn) return found;
+  return undefined;
+}
+
+function makeItem(
+  event: RawEvent,
+  kind: ContextItem["kind"],
+  label: string,
+  tokens: TokenCount,
+  extra: Partial<ContextItem> = {},
+): ContextItem {
+  return {
+    id: `${event.type}:${event.seq}`,
+    ref: { seq: event.seq },
+    kind,
+    label,
+    visible: true,
+    tokens,
+    children: [],
+    ...extra,
+  };
+}
+
+function messageKind(event: RawEvent): { kind: ContextItem["kind"]; inject?: { kind: string; label: string } } {
+  if (event.type === "system/message") return { kind: "assistant" };
+  if (event.type === "developer/message") return { kind: "inject" };
+  if (event.type === "assistant/message") return { kind: "assistant" };
+  const source = messageOf(event)?.source;
+  const sourceKind = typeof source?.kind === "string" ? source.kind : "user";
+  return sourceKind === "user" ? { kind: "user" } : { kind: "inject" };
+}
+
+/** 把一条 surface 消息工件挂到树上。 */
+function attachMessage(state: BuildState, event: RawEvent, turn: TurnState): void {
+  const message = messageOf(event);
+  const text = textOf(message);
+  const tokens = tokensOf(event, state.meter);
+  const placement = placementOf(event);
+  const parent = placement.callId === undefined ? undefined : findCall(state, turn, placement.callId);
+  const tool = typeof data(event).name === "string" ? (data(event).name as string) : undefined;
+
+  if (parent && placement.subCallId !== undefined) {
+    const child = parent.children.get(placement.subCallId);
+    if (child) {
+      child.resultTokens = sum(tokens);
+      child.isError = message?.isError === true;
+      child.visible = !state.replaced.has(event.seq);
+      if (!child.visible) child.shadowed = [{ ref: child.ref, tokens: child.tokens, isError: child.isError }];
+      parent.item.resultTokens = (parent.item.resultTokens ?? 0) + sum(tokens);
+      if (message?.isError === true) parent.item.isError = true;
+      return;
+    }
+  }
+
+  const kind = messageKind(event);
+  let item: ContextItem;
+  if (event.type === "tool/result" && placement.callId !== undefined) {
+    if (parent) {
+      parent.item.resultTokens = sum(tokens);
+      parent.item.isError = message?.isError === true;
+      // 结果被替换只影响结果本身；调用条目仍可见，详情里单独标出结果已压缩。
+      if (state.replaced.has(event.seq)) {
+        parent.item.resultShadowed = { ref: { seq: event.seq, callId: placement.callId }, tokens, isError: message?.isError === true };
+      }
+    }
+    return;
+  }
+  if (kind.kind === "user") {
+    item = makeItem(event, "user", userLabel(text), tokens);
+    turn.sawUser ||= true;
+  } else if (kind.kind === "inject") {
+    const inject = injectLabel(event, text);
+    item = makeItem(event, "inject", inject.label, tokens, { tool: inject.kind });
+  } else if (event.type === "tool/result") {
+    // 找不到对应调用的结果（例如调用不在已加载范围）单独成条，按工具名标注。
+    item = makeItem(event, "call", tool ? `${tool} 结果` : "工具结果", tokens, { tool: "tool", isError: message?.isError === true });
+    item.label = oneLine(text, 48) || item.label;
+  } else {
+    item = makeItem(event, "assistant", oneLine(text, 48) || "助手输出", tokens);
+  }
+  if (event.type !== "system/message") turn.items.push(item);
+}
+
+function attachCall(state: BuildState, event: RawEvent, turn: TurnState): void {
+  const payload = data(event);
+  const callId = typeof payload.callId === "string" ? payload.callId : undefined;
+  const tool = typeof payload.name === "string" ? payload.name : "tool";
+  if (callId === undefined) return;
+  const args = callArguments(event);
+  const item: ContextItem = {
+    id: `${event.type}:${event.seq}`,
+    ref: { seq: event.seq, callId },
+    kind: "call",
+    tool,
+    label: labelOf(tool, args),
+    visible: !state.replaced.has(event.seq),
+    tokens: tokensOf(event, state.meter),
+    children: [],
+  };
+  if (!item.visible) item.shadowed = [{ ref: item.ref, tokens: item.tokens, isError: false }];
+  const record: CallState = { item, turn: turn.turn, children: new Map() };
+  state.calls.set(callId, record);
+  state.calls_count += 1;
+  turn.items.push(item);
+}
+
+function attachSub(state: BuildState, event: RawEvent, turn: TurnState): void {
+  const placement = placementOf(event);
+  const parent = placement.callId === undefined ? undefined : findCall(state, turn, placement.callId);
+  const subCallId = placement.subCallId;
+  if (!parent || subCallId === undefined || parent.children.has(subCallId)) return;
+  const payload = data(event);
+  const tool = typeof payload.name === "string" ? payload.name : "sub";
+  const args = callArguments(event);
+  const child: ContextItem = {
+    id: `${parent.item.id}>${subCallId}`,
+    ref: { seq: event.seq, callId: placement.callId, subCallId },
+    kind: "sub",
+    tool,
+    label: labelOf(tool, args),
+    visible: !state.replaced.has(event.seq),
+    tokens: tokensOf(event, state.meter),
+    isError: payload.isError === true,
+    children: [],
+  };
+  if (!child.visible) child.shadowed = [{ ref: child.ref, tokens: child.tokens, isError: child.isError === true }];
+  parent.children.set(subCallId, child);
+  parent.item.children.push(child);
+  state.subs_count += 1;
+}
+
+/** 遍历事件，把每个 surface 工件挂到对应的轮次与调用下。 */
+function collect(state: BuildState): void {
+  let currentTurn = 0;
+  for (const event of state.events) {
+    const turnNumber = collectEvent(state, event, currentTurn);
+    if (turnNumber !== undefined) currentTurn = turnNumber;
+  }
+}
+
+/** 处理一条事件，返回新的当前轮次。 */
+function collectEvent(state: BuildState, event: RawEvent, currentTurn: number): number | undefined {
+  const turnNumber = turnOf(event, currentTurn);
+  if (event.type === "turn/start") {
+    ensureTurn(state, turnNumber);
+    return turnNumber;
+  }
+  if (event.type === "step/start") {
+    const turn = ensureTurn(state, turnNumber);
+    const step = data(event).step;
+    if (turn.firstStep === undefined && typeof step === "number") turn.firstStep = step;
+    return turnNumber;
+  }
+  if (isReplace(event)) {
+    state.compactions += 1;
+    return undefined;
+  }
+  if (!SURFACE_TYPES.has(event.type) || turnNumber === 0) return undefined;
+  const turn = ensureTurn(state, turnNumber);
+  attachEvent(state, event, turn);
+  return turnNumber;
+}
+
+function attachEvent(state: BuildState, event: RawEvent, turn: TurnState): void {
+  const placement = placementOf(event);
+  if (event.type === "tool/call") {
+    attachCall(state, event, turn);
+    return;
+  }
+  if (event.type === "tool/ptc-dispatch") {
+    attachSub(state, event, turn);
+    return;
+  }
+  if (placement.subCallId !== undefined && placement.callId !== undefined) {
+    // 子调用的结果仍记在父结果里，这里只补子调用条目上的状态。
+    const parent = findCall(state, turn, placement.callId);
+    const child = parent?.children.get(placement.subCallId);
+    if (child) {
+      child.isError = messageOf(event)?.isError === true || child.isError === true;
+      return;
+    }
+  }
+  attachMessage(state, event, turn);
+}
+
+/** 轮次层级：起点可见、本轮新增、累计可见。 */
+function summarizeTurns(state: BuildState, systemTokens: number): TurnNode[] {
+  let running = systemTokens;
+  const turns: TurnNode[] = [];
+  for (const number of state.order) {
+    const turn = state.turns.get(number);
+    if (!turn) continue;
+    const grew = turn.items.reduce((total, item) => total + sum(item.tokens) + sumResults(item), 0);
+    const openTokens = running;
+    const node: TurnNode = {
+      turn: turn.turn,
+      note: turn.items.find((item) => item.kind === "user")?.label ?? "",
+      openTokens,
+      items: turn.items,
+      grewTokens: grew,
+      closeTokens: openTokens + grew,
+    };
+    running = node.closeTokens;
+    turns.push(node);
+  }
+  return turns;
+}
+
+/** 调用类条目的结果 token 与调用本身的参数 token 分开累计。 */
+function sumResults(item: ContextItem): number {
+  const own = item.resultTokens ?? 0;
+  return own + item.children.reduce((total, child) => total + sum(child.tokens) + sumResults(child), 0);
+}
+
+/** 统计一期“未覆盖”的候选：所有 defer 判定。 */
+function deferStat(items: readonly ContextItem[]): TrajectorySnapshot["defer"] {
+  const byTool = new Map<string, { count: number; tokens: number }>();
+  let count = 0;
+  let tokens = 0;
+  const visit = (item: ContextItem): void => {
+    if (item.kind !== "call" && item.kind !== "sub") {
+      for (const child of item.children) visit(child);
+      return;
+    }
+    const { decision } = decide();
+    if (decision.action === "defer") {
+      const tool = item.tool ?? item.kind;
+      const amount = sum(item.tokens) + (item.resultTokens ?? 0);
+      count += 1;
+      tokens += amount;
+      const row = byTool.get(tool) ?? { count: 0, tokens: 0 };
+      row.count += 1;
+      row.tokens += amount;
+      byTool.set(tool, row);
+    }
+    for (const child of item.children) visit(child);
+  };
+  for (const item of items) visit(item);
+  return { count, tokens, byTool: [...byTool].map(([tool, row]) => ({ tool, ...row })) };
+}
+
+/** 只保留最近 N 轮；N 为 0 或负数表示全部。 */
+function windowTurns(turns: TurnNode[], recentTurns: number | undefined): { visible: TurnNode[]; earlier: number } {
+  if (recentTurns === undefined || recentTurns <= 0 || turns.length <= recentTurns) {
+    return { visible: turns, earlier: 0 };
+  }
+  const cut = turns.length - recentTurns;
+  return { visible: turns.slice(cut), earlier: cut };
+}
+
+export function projectTrajectory(
+  events: readonly RawEvent[],
+  options: ProjectOptions = {},
+): TrajectorySnapshot {
+  const state: BuildState = {
+    events,
+    replaced: replacedSeqs(events),
+    meter: options.meter,
+    calls: new Map(),
+    turns: new Map(),
+    order: [],
+    compactions: 0,
+    calls_count: 0,
+    subs_count: 0,
+  };
+  collect(state);
+  const system: SystemCost = {
+    tokens: firstStepTokens(events, options.meter) + firstStepDeveloperTokens(events, options.meter),
+    tools: toolsOf(events),
+  };
+  const { visible, earlier } = windowTurns(summarizeTurns(state, system.tokens), options.recentTurns);
+  const items = visible.flatMap((turn) => turn.items);
+  return {
+    session: metaOf(events),
+    system,
+    turns: visible,
+    turnCount: visible.length,
+    earlierTurns: earlier,
+    compactions: state.compactions,
+    stats: {
+      calls: state.calls_count,
+      subs: state.subs_count,
+      items: items.length + items.reduce((total, item) => total + item.children.length, 0),
+      totalTokens: visible.at(-1)?.closeTokens ?? system.tokens,
+    },
+    defer: deferStat(items),
+    measurement: options.meter === undefined ? "estimate" : "meter",
+  };
+}
+
+/** 本轮第 1 个 step 之前的系统提示词成本，作为所有轮次的起点底噪。 */
+function firstStepTokens(events: readonly RawEvent[], meter: ProjectOptions["meter"]): number {
+  for (const event of events) {
+    if (event.type !== "system/message") continue;
+    return tokensOf(event, meter).input;
+  }
+  return 0;
+}
+
+/** 第 1 个 step 内、首条用户消息之前的 developer/message（工具增量等）也属于系统底噪。 */
+function firstStepDeveloperTokens(events: readonly RawEvent[], meter: ProjectOptions["meter"]): number {
+  let tokens = 0;
+  let turned = false;
+  for (const event of events) {
+    if (event.type === "turn/start") {
+      if (turned) break;
+      turned = true;
+      continue;
+    }
+    if (event.type === "user/message") break;
+    if (event.type === "developer/message") tokens += tokensOf(event, meter).input;
+  }
+  return tokens;
+}
+
+export { blocksOf, estimateText };
+export type { ShadowedSegment };

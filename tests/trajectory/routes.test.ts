@@ -1,0 +1,104 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vite-plus/test";
+import { createRoutes, DETAIL_PATH, LIST_PATH, installRoutes, type RouteHost } from "../../src/host/routes.js";
+import { createStore } from "../../src/host/store.js";
+
+const fixture = fileURLToPath(new URL("../fixtures/session-mini.jsonl", import.meta.url));
+
+function session() {
+  const events = readFileSync(fixture, "utf8")
+    .split("\n")
+    .filter((line) => line.trim().length > 0)
+    .map((line) => JSON.parse(line) as { type: string });
+  return { snapshotEvents: () => events.filter((event) => event.type !== "session") };
+}
+
+function host() {
+  const content = session();
+  return {
+    sessions: { get: (id: string) => (id === "s1" ? content : undefined) },
+  };
+}
+
+function store() {
+  return createStore(host(), { recentTurns: 20 });
+}
+
+function get(path: string): Response {
+  const route = createRoutes(store(), 20).find((item) => item.path === path);
+  if (route === undefined) throw new Error(`route ${path} missing`);
+  return route.answer(new Request(`http://localhost${path}?session=s1`));
+}
+
+describe("只读轨迹路由", () => {
+  it("列表返回上下文树，并带上会话 id", async () => {
+    const response = get(LIST_PATH);
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { session: { id: string }; turns: unknown[]; stats: { calls: number } };
+    expect(body.session.id).toBe("s1");
+    expect(body.turns.length).toBe(3);
+    expect(body.stats.calls).toBe(11);
+  });
+
+  it("缺少会话返回 400，未知会话返回 404", () => {
+    const routes = createRoutes(store(), 20);
+    const list = routes[0]!;
+    expect(list.answer(new Request(`http://localhost${LIST_PATH}`)).status).toBe(400);
+    expect(list.answer(new Request(`http://localhost${LIST_PATH}?session=nope`)).status).toBe(404);
+  });
+
+  it("详情按 seq 取原文，非法参数返回 400", async () => {
+    const routes = createRoutes(store(), 20);
+    const detail = routes[1]!;
+    expect(detail.path).toBe(DETAIL_PATH);
+    const ok = detail.answer(new Request(`http://localhost${DETAIL_PATH}?session=s1&seq=20`));
+    expect(ok.status).toBe(200);
+    const body = (await ok.json()) as { arguments?: string; result?: string; tokens: { input: number } };
+    expect(body.arguments).toContain("grep");
+    expect(body.tokens.input).toBeGreaterThan(0);
+    expect(detail.answer(new Request(`http://localhost${DETAIL_PATH}?session=s1&seq=x`)).status).toBe(400);
+    expect(detail.answer(new Request(`http://localhost${DETAIL_PATH}?session=s1&seq=99999`)).status).toBe(404);
+  });
+
+  it("turns 参数限制首屏轮数", async () => {
+    const route = createRoutes(store(), 20)[0]!;
+    const body = (await route.answer(new Request(`http://localhost${LIST_PATH}?session=s1&turns=1`)).json()) as {
+      turns: { turn: number }[];
+      earlierTurns: number;
+    };
+    expect(body.turns.map((turn) => turn.turn)).toEqual([3]);
+    expect(body.earlierTurns).toBe(2);
+  });
+});
+
+describe("路由注册", () => {
+  it("拒绝跨站 Origin 与非只读方法", async () => {
+    const registered: { path: string; handler: (req: unknown, res: unknown) => Promise<void> }[] = [];
+    const result = installRoutes(
+      { webServer: { register: (route) => { registered.push(route as never); return () => {}; } } },
+      store(),
+      20,
+    );
+    expect(typeof result).toBe("function");
+    expect(registered.map((route) => route.path).sort()).toEqual([DETAIL_PATH, LIST_PATH].sort());
+    const write = async (req: unknown): Promise<number> => {
+      let status = 0;
+      await registered[0]!.handler(req, {
+        writeHead: (code: number) => { status = code; },
+        end: () => {},
+      });
+      return status;
+    };
+    expect(await write({ method: "POST", url: `${LIST_PATH}?session=s1`, headers: {} })).toBe(405);
+    expect(
+      await write({ method: "GET", url: `${LIST_PATH}?session=s1`, headers: { host: "localhost:1", origin: "https://evil" } }),
+    ).toBe(403);
+    expect(await write({ method: "GET", url: `${LIST_PATH}?session=s1`, headers: { host: "localhost:1" } })).toBe(200);
+  });
+
+  it("没有 webServer 时安静地什么都不做", () => {
+    const host: RouteHost = {};
+    expect(typeof installRoutes(host, store(), 20)).toBe("function");
+  });
+});

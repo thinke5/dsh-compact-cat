@@ -4,6 +4,7 @@ import type { PluginConfig } from "./types.js";
 export const PLUGIN_DEFAULTS: Readonly<PluginConfig> = Object.freeze({
   takeoverPresets: true,
   inspectorEnabled: true,
+  recentTurns: 20,
 });
 
 /** 插件私有键；不得透传给宿主压缩引擎。 */
