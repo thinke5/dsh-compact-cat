@@ -82,19 +82,22 @@ describe("路由注册", () => {
     );
     expect(typeof result).toBe("function");
     expect(registered.map((route) => route.path).sort()).toEqual([DETAIL_PATH, LIST_PATH].sort());
-    const write = async (req: unknown): Promise<number> => {
-      let status = 0;
-      await registered[0]!.handler(req, {
-        writeHead: (code: number) => { status = code; },
-        end: () => {},
+    const write = (req: unknown): Promise<number> =>
+      new Promise((resolve) => {
+        let status = 0;
+        void registered[0]!.handler(req, {
+          writeHead: (code: number) => { status = code; },
+          end: () => resolve(status),
+        });
       });
-      return status;
-    };
     expect(await write({ method: "POST", url: `${LIST_PATH}?session=s1`, headers: {} })).toBe(405);
+    const base = {};
     expect(
-      await write({ method: "GET", url: `${LIST_PATH}?session=s1`, headers: { host: "localhost:1", origin: "https://evil" } }),
+      await write({ ...base, method: "GET", url: `${LIST_PATH}?session=s1`, headers: { host: "localhost:1", origin: "https://evil" } }),
     ).toBe(403);
-    expect(await write({ method: "GET", url: `${LIST_PATH}?session=s1`, headers: { host: "localhost:1" } })).toBe(200);
+    // 非回环 Host（DNS rebinding）同样拒绝
+    expect(await write({ ...base, method: "GET", url: `${LIST_PATH}?session=s1`, headers: { host: "evil.example" } })).toBe(403);
+    expect(await write({ ...base, method: "GET", url: `${LIST_PATH}?session=s1`, headers: { host: "localhost:1" } })).toBe(200);
   });
 
   it("没有 webServer 时安静地什么都不做", () => {

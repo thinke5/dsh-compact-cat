@@ -1,5 +1,5 @@
 import type { ComponentType } from "react";
-import { TrajectoryView } from "./TrajectoryView.js";
+import { TabErrorBoundary, TrajectoryView } from "./TrajectoryView.js";
 import { en, zh } from "./locales.js";
 
 export const NAMESPACE = "compact-cat";
@@ -50,6 +50,12 @@ export interface TabInfo {
 /** 未挂进宿主会话树时，宿主用独立的 props 注入口；两条路径都取了才认。 */
 type Injected = { useTabInfo?: () => TabInfo } & TabInfo;
 
+/** tab 标题跟随界面语言（宿主 locale 未就给中文名）。 */
+function tabTitle(): string {
+  const lang = typeof document === "undefined" ? "zh" : document.documentElement.lang;
+  return lang.toLowerCase().startsWith("zh") ? zh["tab.title"] : en["tab.title"];
+}
+
 /** 把宿主的会话信息送进组件：优先用 useTabInfo，其次用直接注入的 props。 */
 function viewOf(props: Injected, root: { sidebarRight?: { openTab?(kind: string): void } }) {
   const info = props.useTabInfo !== undefined ? props.useTabInfo() : props;
@@ -75,14 +81,18 @@ export function apply(ctx: ClientContext): void {
   ctx.effect(() => {
     const tabs = ctx.sidebarRightTabs;
     if (tabs === undefined) return () => {};
-    return tabs.register({ id: TAB_ID, kind: TAB_KIND, title: "压缩轨迹", priority: "extension" });
+    return tabs.register({ id: TAB_ID, kind: TAB_KIND, title: tabTitle(), priority: "extension" });
   }, "compact-cat: tab type");
   ctx.effect(
     () =>
       ctx.slots.inject("sidebar.right.pane.tab", () =>
         ctx.slots.register(
           { name: "sidebar.right.pane.tab", key: TAB_ID, locale: NAMESPACE },
-          (props: Injected) => viewOf(props, root),
+          (props: Injected) => (
+            <TabErrorBoundary>
+              {viewOf(props, root)}
+            </TabErrorBoundary>
+          ),
         ),
       ),
     "compact-cat: sidebar",

@@ -16,6 +16,8 @@
 - 路由挂在 `webServer.register` 上，而不是 `connection.fetch`：后者在 `dsh-web-app` 的 `/api` 通道下，未认证的浏览器请求会被 401 拦下；`webServer` 路由自带 Host/Origin 围栏（同源校验 + 只允许 GET/HEAD），读取只涉及当前进程内的会话快照。
 - 投影是纯函数（`src/trajectory/project.ts`），宿主事件形状变化只影响 `src/trajectory/events.ts` 的解析层；工具调用事件必须自己进 surface 集合——`tool/call`、`tool/ptc-dispatch` 不是消息事件，漏掉会把整棵树压扁成“助手输出 + 工具结果”。
 - 宿主 `surfaceOp` 同时存在裸字符串（`"append" | "replace"`）与对象（`{ op, startSeq, endSeq }`）两种写法，判断遮蔽必须两种都认。
+- 压缩的遮蔽区间在计量事件上（`compaction/summary|prune` 的 `data.shadowedRange`），不在 replace 的 `surfaceOp` 里；摘要事件本身就是模型可见的一条消息，必须作为 surface 节点挂进树，否则“压缩点”在树上是空的。紧随计量事件的那条 replace 只算一次压缩，其余 replace 各算一次。
+- 审阅补丁：路由围栏要求回环 Host（防 DNS rebinding）、拒绝 `sec-fetch-site: cross-site`、同源 Origin，并保证读会话抛错时回 500 而不是挂起；错误边界类要显式在构造函数里赋 `state`，不依赖类字段初始化（插件按不同构建目标打包时它会丢）。
 - UI 证据不依赖宿主 GUI 的登录态：用 `lib/client.js` 的真实产物在本地页面里按 `__ModuleLoader__` 约定加载，取数走同一份 host 路由代码（`.tmp/plugin-harness.cjs`、`.tmp/serve-route.ts`，均不入库）。宿主注入的 `useTabInfo` 在浏览器里可以没有，组件必须能退回 `sideSessionId` 直接注入。
 - 侧栏 tab 类型必须用 `sidebarRightTabs.register` 与 `sidebar.right.pane.tab` 两步注册，第二步的键是第一步的 `id`；会话 id 从 slot 注入的 `useTabInfo()`（或直接注入的 `sideSessionId`）取，不在组件里额外依赖宿主服务。
 
@@ -34,5 +36,5 @@
 | -------- | ---------------- | ---------------------- |
 | 类型     | `pnpm typecheck` | 通过                   |
 | 静态检查 | `pnpm lint`      | 27 文件，0 警告 0 错误 |
-| 测试     | `pnpm test`      | 4 文件 19 项通过       |
+| 测试     | `pnpm test`      | 4 文件 20 项通过       |
 | 构建     | `pnpm build`     | 宿主 + 客户端构建成功  |

@@ -83,6 +83,30 @@ describe("上下文树投影", () => {
     expect(snapshot.compactions).toBe(2);
   });
 
+  it("宿主压缩的 shadowedRange 会遮蔽原文，并从本轮累计里扣除", () => {
+    const events = loadFixture();
+    const call = events.find((event) => event.type === "tool/call")!;
+    const result = events.find((event) => event.type === "tool/result" && event.seq > call.seq)!;
+    const plain = projectTrajectory(events);
+    const summary = {
+      type: "compaction/summary",
+      seq: 9500,
+      data: {
+        turn: 1,
+        shadowedRange: { start: call.seq, end: result.seq },
+        shadowedTokenCount: 1,
+        message: { role: "user", content: [{ type: "text", text: "旧内容摘录" }] },
+      },
+      surfaceOp: { op: "replace", startSeq: call.seq, endSeq: result.seq },
+    } as unknown as RawEvent;
+    const compacted = projectTrajectory([...events, summary]);
+    const items = compacted.turns.flatMap((turn) => turn.items);
+    expect(items.find((item) => item.ref.seq === call.seq)?.visible).toBe(false);
+    expect(compacted.compactions).toBe(1);
+    expect(compacted.turns[0]!.closeTokens).toBeLessThan(plain.turns[0]!.closeTokens);
+    expect(items.some((item) => item.label.includes("旧内容摘录"))).toBe(true);
+  });
+
   it("只加载最近 N 轮，并报告更早的轮数", () => {
     const snapshot = projectTrajectory(loadFixture(), { recentTurns: 1 });
     expect(snapshot.turns.map((turn) => turn.turn)).toEqual([3]);

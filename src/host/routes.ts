@@ -52,13 +52,31 @@ function hostOf(request: NodeRequest): string | undefined {
   return header(request, "host");
 }
 
-/** 围栏：只读方法、同源 Origin；有宿主校验时交给宿主。 */
+const LOOPBACK = /^(127\.\d{1,3}\.\d{1,3}\.\d{1,3}|localhost|\[::1\])(:\d+)?$/i;
+
+/** Host 必须是回环地址：防 DNS rebinding，只允许本机页面读取。 */
+function loopbackHost(request: NodeRequest): boolean {
+  const value = hostOf(request);
+  return value !== undefined && LOOPBACK.test(value);
+}
+
+/** 同源判断：Origin 的协议与 Host 必须和请求自身的 Host 一致。 */
+function sameOrigin(request: NodeRequest): boolean {
+  const origin = header(request, "origin");
+  if (origin === undefined) return true;
+  const value = hostOf(request);
+  return value !== undefined && (origin === `http://${value}` || origin === `https://${value}`);
+}
+
+/**
+ * 围栏：只读方法、回环 Host、同源 Origin，拒绝浏览器标记的跨站请求；
+ * 宿主有 connection 时再按它自己的信任策略校验一次。
+ */
 function fence(request: NodeRequest, host: RouteHost, parsed: Request): number | undefined {
   if (request.method !== "GET" && request.method !== "HEAD") return 405;
-  const origin = header(request, "origin");
-  if (origin !== undefined && origin !== `http://${hostOf(request)}` && origin !== `https://${hostOf(request)}`) {
-    return 403;
-  }
+  if (!loopbackHost(request)) return 403;
+  if (header(request, "sec-fetch-site") === "cross-site") return 403;
+  if (!sameOrigin(request)) return 403;
   const rejection = host.connection?.requestRejection?.(parsed);
   if (rejection !== undefined) return rejection;
   return undefined;
@@ -111,19 +129,32 @@ function handlerOf(
   host: RouteHost,
   route: { answer(request: Request): Response },
 ): WebRoute["handler"] {
-  return async (req, res) => {
+  return (req, res) => {
     const request = new Request(`http://${hostOf(req) ?? "localhost"}${req.url ?? "/"}`, {
       method: req.method === "HEAD" ? "HEAD" : "GET",
     });
     const rejection = fence(req, host, request);
-    const response = rejection === undefined ? route.answer(request) : json(rejection, { error: "rejected" });
-    const body = await response.text();
+    let response: Response;
+    try {
+      response = rejection === undefined ? route.answer(request) : json(rejection, { error: "rejected" });
+    } catch {
+      // 读会话失败不能挂起请求：返回 500，错误细节留给日志。
+      response = json(500, { error: "internal" });
+    }
     const headers: Record<string, string> = {};
     response.headers.forEach((value, key) => {
       headers[key] = value;
     });
-    res.writeHead(response.status, headers);
-    res.end(req.method === "HEAD" ? undefined : body);
+    void response.text().then(
+      (body) => {
+        res.writeHead(response.status, headers);
+        res.end(req.method === "HEAD" ? undefined : body);
+      },
+      () => {
+        res.writeHead(500, { "content-type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ error: "internal" }));
+      },
+    );
   };
 }
 

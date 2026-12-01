@@ -55,6 +55,8 @@ export interface ContextItem {
   shadowed?: ShadowedSegment[];
   /** 调用类条目：结果被替换后保存被遮蔽的那一段。 */
   resultShadowed?: ShadowedSegment;
+  /** 命中的策略与判定；一期恒为 noop/keep → defer。 */
+  policy?: ItemDecision;
   children: ContextItem[];
 }
 
@@ -133,5 +135,7 @@ export interface DetailView {
   shadowed?: string;
   /** 原始事件 JSON。 */
   raw?: string;
+  /** 该条目命中的策略判定，便于不依赖列表也能解释。 */
+  decision?: string;
   tokens: TokenCount;
 }

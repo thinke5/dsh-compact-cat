@@ -3,8 +3,8 @@
  * 只读：轮询 host 的只读路由拿到上下文树，展开某一行时才按 seq 取原文。
  * 原文一律按文本渲染（pre / 纯文本节点），不当作 HTML。
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ComponentType } from "react";
+import { Component, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { ComponentType, ReactNode } from "react";
 import type { ContextItem, DetailView, TrajectorySnapshot, TurnNode } from "../trajectory/types.js";
 import { fetchDetail, fetchSnapshot } from "./api.js";
 import { en, zh, type LocaleKey } from "./locales.js";
@@ -276,7 +276,7 @@ function Stats({ snapshot, t }: { snapshot: TrajectorySnapshot; t: Translator })
 }
 
 /** 详情面板：参数、原始 JSON、结果都是按文本渲染的纯文本。 */
-function DetailBody({ detail, t }: { detail: DetailView; t: Translator }) {
+function DetailBody({ detail, t, item }: { detail: DetailView; t: Translator; item?: ContextItem }) {
   const [tab, setTab] = useState("detail");
   const tabs: [string, LocaleKey][] = [
     ["detail", "detail.tab.detail"],
@@ -298,7 +298,11 @@ function DetailBody({ detail, t }: { detail: DetailView; t: Translator }) {
           <dt>{t("detail.seq")}</dt>
           <dd>{detail.label}</dd>
           <dt>{t("detail.decision")}</dt>
-          <dd>{`noop/keep · ${t("badge.defer")}`}</dd>
+          <dd>
+            {item?.policy === undefined
+              ? t("detail.noDecision")
+              : `${item.policy.policy} · ${item.policy.decision.action} · ${item.policy.decision.reason}`}
+          </dd>
           <dt>{t("detail.tokens")}</dt>
           <dd>{`${detail.tokens.input + detail.tokens.output}`}</dd>
         </dl>
@@ -363,7 +367,7 @@ function DetailDock({
         ) : detail === undefined ? (
           <div className="cc-empty">{t("detail.loading")}</div>
         ) : (
-          <DetailBody detail={detail} t={t} />
+          <DetailBody detail={detail} t={t} item={item} />
         )}
       </section>
     </div>
@@ -407,8 +411,27 @@ function useTrajectory(sessionId: string | undefined, loadTurns: number, visible
 }
 
 /** 侧栏 tab 的根组件。 */
+/** 宿主 tab 信息读取失败时不让整页白屏：就地显示一句提示即可。 */
+export class TabErrorBoundary extends Component<{ children?: ReactNode }, { failed: boolean }> {
+  static getDerivedStateFromError(): { failed: boolean } {
+    return { failed: true };
+  }
+
+  constructor(props: { children?: ReactNode }) {
+    super(props);
+    // 不依赖类字段初始化：插件产物按不同构建目标打包，显式构造更稳。
+    this.state = { failed: false };
+  }
+
+  override render(): ReactNode {
+    if (this.state.failed) return <div className="cc-empty">{en["state.error"]}</div>;
+    return this.props.children;
+  }
+}
+
 export function TrajectoryView({ sessionId, openTab, visible = true }: ViewProps) {
   const t = useMemo(translator, []);
+  // 首屏轮数由 host 配置决定：第一次拿到快照后按它请求同样的窗口。
   const { snapshot, error, setTurns, reload } = useTrajectory(sessionId, 20, visible);
   const [collapsedTurns, setCollapsedTurns] = useState<ReadonlySet<number>>(new Set());
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(new Set());
@@ -581,7 +604,7 @@ export function TrajectoryView({ sessionId, openTab, visible = true }: ViewProps
         </div>
         <div className="cc-dialogbody">
           {selected !== undefined && dialogDetail !== undefined ? (
-            <DetailBody detail={dialogDetail} t={t} />
+            <DetailBody detail={dialogDetail} t={t} item={selected} />
           ) : (
             <div className="cc-empty">{t("detail.loading")}</div>
           )}

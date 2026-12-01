@@ -75,6 +75,29 @@ export function replaceRange(event: RawEvent): { start: number; end: number } | 
   return { start: op.startSeq, end: op.endSeq ?? op.startSeq };
 }
 
+/** 压缩计量事件：shadowedRange 是它的数据字段，不在 surfaceOp 上。 */
+export const COMPACTION_EVENTS = ["compaction/summary", "compaction/prune"] as const;
+
+/**
+ * 一次压缩遮蔽了哪一段：宿主优先写 `compaction/summary|prune` 的 `shadowedRange`，
+ * 只有旧数据才把区间写在 replace 事件自己的 surfaceOp 上。
+ */
+export function shadowRangeOf(event: RawEvent): { start: number; end: number } | undefined {
+  if ((COMPACTION_EVENTS as readonly string[]).includes(event.type)) {
+    const range = data(event).shadowedRange as { start?: unknown; end?: unknown } | undefined;
+    if (typeof range?.start === "number" && typeof range.end === "number") {
+      return { start: range.start, end: range.end };
+    }
+    return undefined;
+  }
+  return replaceRange(event);
+}
+
+/** 一条压缩事件对模型可见的“替身”：summary/prune 自身是一条 surface 消息。 */
+export function isCompaction(event: RawEvent): boolean {
+  return (COMPACTION_EVENTS as readonly string[]).includes(event.type);
+}
+
 export function surfaceOf(event: RawEvent): SurfaceFields {
   const value = event as RawEvent & SurfaceFields;
   return { surfaceOp: value.surfaceOp, sourceEventSeqs: value.sourceEventSeqs };

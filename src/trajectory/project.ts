@@ -9,7 +9,7 @@
  * - 本轮第 1 个 step 内的 surface 工件计入“起点可见”（系统提示词 + 工具 schema + 历史），
  *   之后 step 的工件计入“本轮新增”。
  */
-import { textOf, blocksOf, messageOf, oneLine, isReplace, replaceRange, data, type RawEvent, type RawMessage } from "./events.js";
+import { textOf, blocksOf, messageOf, oneLine, isReplace, shadowRangeOf, isCompaction, data, type RawEvent, type RawMessage } from "./events.js";
 import { estimateMessage, estimateText, estimateToolCall } from "./estimate.js";
 import type {
   ContextItem,
@@ -30,6 +30,8 @@ export interface ProjectOptions {
 }
 
 const SURFACE_TYPES = new Set([
+  "compaction/summary",
+  "compaction/prune",
   "system/message",
   "user/message",
   "developer/message",
@@ -52,6 +54,8 @@ interface TurnState {
   items: ContextItem[];
   firstStep: number | undefined;
   sawUser: boolean;
+  /** 本轮工件中被压缩掉的 token 合计，用于从“累计可见”里扣掉。 */
+  removed: number;
 }
 
 interface CallState {
@@ -60,15 +64,30 @@ interface CallState {
   children: Map<string, ContextItem>;
 }
 
-/** replace 事件会把目标工件从模型可见视图中移除。 */
+/**
+ * 压缩会把一段目标工件从模型可见视图中移除；原文仍留在日志里。
+ * 区间优先取宿主计量事件（`compaction/summary|prune` 的 `shadowedRange`），
+ * 旧数据把区间写在 replace 自己的 `surfaceOp` 上，也一并认。
+ */
 function replacedSeqs(events: readonly RawEvent[]): Set<number> {
   const targets = new Set<number>();
   for (const event of events) {
-    const range = replaceRange(event);
+    if (!isCompaction(event) && !isReplace(event)) continue;
+    const range = shadowRangeOf(event);
     if (range === undefined) continue;
     for (let seq = range.start; seq <= range.end; seq += 1) targets.add(seq);
   }
   return targets;
+}
+
+/** 一段被压缩区间的原始 token；用来让“本轮新增”与“累计可见”对账。 */
+function rangeTokens(events: readonly RawEvent[], meter: ProjectOptions["meter"], range: { start: number; end: number }): number {
+  let total = 0;
+  for (const event of events) {
+    if (event.seq < range.start || event.seq > range.end) continue;
+    total += tokensOf(event, meter).input + tokensOf(event, meter).output;
+  }
+  return total;
 }
 
 function turnOf(event: RawEvent, current: number): number {
@@ -219,12 +238,14 @@ interface BuildState {
   compactions: number;
   calls_count: number;
   subs_count: number;
+  /** 刚记过计量的那个区间：紧随其后的 replace 不再重复计压缩次数。 */
+  pendingShadow: Set<number>;
 }
 
 function ensureTurn(state: BuildState, turn: number): TurnState {
   const existing = state.turns.get(turn);
   if (existing) return existing;
-  const created: TurnState = { turn, items: [], firstStep: undefined, sawUser: false };
+  const created: TurnState = { turn, items: [], firstStep: undefined, sawUser: false, removed: 0 };
   state.turns.set(turn, created);
   state.order.push(turn);
   return created;
@@ -272,19 +293,6 @@ function attachMessage(state: BuildState, event: RawEvent, turn: TurnState): voi
   const placement = placementOf(event);
   const parent = placement.callId === undefined ? undefined : findCall(state, turn, placement.callId);
   const tool = typeof data(event).name === "string" ? (data(event).name as string) : undefined;
-
-  if (parent && placement.subCallId !== undefined) {
-    const child = parent.children.get(placement.subCallId);
-    if (child) {
-      child.resultTokens = sum(tokens);
-      child.isError = message?.isError === true;
-      child.visible = !state.replaced.has(event.seq);
-      if (!child.visible) child.shadowed = [{ ref: child.ref, tokens: child.tokens, isError: child.isError }];
-      parent.item.resultTokens = (parent.item.resultTokens ?? 0) + sum(tokens);
-      if (message?.isError === true) parent.item.isError = true;
-      return;
-    }
-  }
 
   const kind = messageKind(event);
   let item: ContextItem;
@@ -386,8 +394,23 @@ function collectEvent(state: BuildState, event: RawEvent, currentTurn: number): 
     return turnNumber;
   }
   if (isReplace(event)) {
+    // 跟在同一区间计量事件后面的 replace 已经计过；其余 replace 各自计一次。
+    if (state.pendingShadow.has(event.seq)) {
+      state.pendingShadow.delete(event.seq);
+    } else {
+      state.compactions += 1;
+    }
+    const range = shadowRangeOf(event);
+    const turn = range === undefined ? undefined : state.turns.get(turnNumber);
+    if (range !== undefined && turn !== undefined) turn.removed += rangeTokens(state.events, state.meter, range);
+    // 压缩摘要本身是模型可见的一条消息，继续往下挂到树上。
+    if (!isCompaction(event)) return turnNumber;
+  } else if (isCompaction(event)) {
     state.compactions += 1;
-    return undefined;
+    const range = shadowRangeOf(event);
+    const turn = range === undefined ? undefined : state.turns.get(turnNumber);
+    if (range !== undefined && turn !== undefined) turn.removed += rangeTokens(state.events, state.meter, range);
+    if (range !== undefined) state.pendingShadow.add(event.seq);
   }
   if (!SURFACE_TYPES.has(event.type) || turnNumber === 0) return undefined;
   const turn = ensureTurn(state, turnNumber);
@@ -424,15 +447,17 @@ function summarizeTurns(state: BuildState, systemTokens: number): TurnNode[] {
   for (const number of state.order) {
     const turn = state.turns.get(number);
     if (!turn) continue;
-    const grew = turn.items.reduce((total, item) => total + sum(item.tokens) + sumResults(item), 0);
+    const items = decideAll(turn.items);
+    const grew = items.reduce((total, item) => total + sum(item.tokens) + sumResults(item), 0);
     const openTokens = running;
     const node: TurnNode = {
       turn: turn.turn,
-      note: turn.items.find((item) => item.kind === "user")?.label ?? "",
+      note: items.find((item) => item.kind === "user")?.label ?? "",
       openTokens,
-      items: turn.items,
+      items,
       grewTokens: grew,
-      closeTokens: openTokens + grew,
+      // 压缩发生在本轮时，结束时模型可见的量要扣掉被遮蔽的原文。
+      closeTokens: Math.max(0, openTokens + grew - turn.removed),
     };
     running = node.closeTokens;
     turns.push(node);
@@ -444,6 +469,15 @@ function summarizeTurns(state: BuildState, systemTokens: number): TurnNode[] {
 function sumResults(item: ContextItem): number {
   const own = item.resultTokens ?? 0;
   return own + item.children.reduce((total, child) => total + sum(child.tokens) + sumResults(child), 0);
+}
+
+/** 给调用与子调用挂上策略判定：一期只有 noop/keep，判定恒为 defer。 */
+function decideAll(items: ContextItem[]): ContextItem[] {
+  const visit = (item: ContextItem): ContextItem => {
+    const next = item.kind === "call" || item.kind === "sub" ? { ...item, policy: decide() } : item;
+    return next.children.length === 0 ? next : { ...next, children: next.children.map(visit) };
+  };
+  return items.map(visit);
 }
 
 /** 统计一期“未覆盖”的候选：所有 defer 判定。 */
@@ -496,6 +530,7 @@ export function projectTrajectory(
     compactions: 0,
     calls_count: 0,
     subs_count: 0,
+    pendingShadow: new Set(),
   };
   collect(state);
   const system: SystemCost = {
