@@ -10,6 +10,8 @@ import type { Store } from "./store.js";
 export const ROUTE_PREFIX = "/api/compact-cat";
 export const LIST_PATH = `${ROUTE_PREFIX}/trajectory`;
 export const DETAIL_PATH = `${ROUTE_PREFIX}/detail`;
+/** 诊断：进程内的装配日志，不涉及会话内容。 */
+export const DIAG_PATH = `${ROUTE_PREFIX}/diag`;
 
 /** 路由要读的最小宿主面。 */
 export interface RouteHost {
@@ -189,16 +191,35 @@ function handlerOf(
  * 会被直接命中；`webServer` 上的同名路径虽然也注册了，但会被连接服务的 `/api` 前缀
  * 抢先接手，只能作为非 Web 组合（例如 headless）的兜底。
  */
+/** 诊断写入通道：由入口注入（写 DSH 目录下的 diag.log）。 */
+export let traceSink: ((message: string) => void) | undefined;
+
+export function setTraceSink(sink: (message: string) => void): void {
+  traceSink = sink;
+}
+
 export function installRoutes(
   host: RouteHost,
   store: Store,
   recentTurns: number,
   logger?: { info?(message: string): void; warn?(message: string): void },
+  extra: { path: string; answer(request: Request): Response }[] = [],
 ): () => void {
   const disposers: (() => void)[] = [];
+  const all = [...createRoutes(store, recentTurns), ...extra];
   const fetchRegistry = host.connectionFetch;
+  logger?.info?.(`[compact-cat] 注册入口 fetch=${typeof fetchRegistry?.register} webServer=${typeof host.webServer?.register}`);
+  // 插件自己的落盘日志也跟着记一份：宿主的 logger 在图形启动里看不到。
+  const trace = (message: string): void => {
+    try {
+      traceSink?.(message);
+    } catch {
+      // 诊断写入失败不影响注册。
+    }
+  };
+  trace(`注册入口 fetch=${typeof fetchRegistry?.register} webServer=${typeof host.webServer?.register}`);
   if (fetchRegistry !== undefined && typeof fetchRegistry.register === "function") {
-    for (const route of createRoutes(store, recentTurns)) {
+    for (const route of all) {
       try {
         const dispose = fetchRegistry.register({
           path: route.path,
@@ -208,25 +229,24 @@ export function installRoutes(
         });
         disposers.push(() => void dispose());
         logger?.info?.(`[compact-cat] fetch 路由已注册 ${route.path}`);
+        trace(`fetch 路由已注册 ${route.path}`);
       } catch (error) {
         logger?.warn?.(`[compact-cat] fetch 路由注册失败 ${route.path} ${String(error)}`);
+        trace(`fetch 路由注册失败 ${route.path} ${String(error)}`);
       }
     }
-    if (disposers.length > 0) return () => disposeAll(disposers);
   }
+  // 兜底：精确 Fetch 路由没被分发时，webServer 上的同名路径仍是最后的入口。
   const server = host.webServer;
-  if (server === undefined || typeof server.register !== "function") {
-    logger?.warn?.("[compact-cat] 宿主没有可用的路由注册面，轨迹路由未注册");
-    return () => {};
-  }
-  for (const route of createRoutes(store, recentTurns)) {
-    try {
-      const dispose = server.register({ kind: "exact", path: route.path, handler: handlerOf(host, route) });
-      disposers.push(dispose);
-      logger?.info?.(`[compact-cat] webServer 路由已注册 ${route.path}`);
-    } catch (error) {
-      // 路由重复注册属于装配错误；不拖垮插件，其余路由照常注册。
-      logger?.warn?.(`[compact-cat] webServer 路由注册失败 ${route.path} ${String(error)}`);
+  if (server !== undefined && typeof server.register === "function") {
+    for (const route of all) {
+      try {
+        const dispose = server.register({ kind: "exact", path: route.path, handler: handlerOf(host, route) });
+        disposers.push(dispose);
+        trace(`webServer 路由已注册 ${route.path}`);
+      } catch (error) {
+        trace(`webServer 路由注册失败 ${route.path} ${String(error)}`);
+      }
     }
   }
   return () => disposeAll(disposers);

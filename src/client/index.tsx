@@ -149,8 +149,6 @@ function registerTabType(ctx: ClientContext): void {
     ctx,
     ["sidebarRightTabs"],
     (scoped) => {
-      // better-sidebar 会从 guide 里认出这张卡片并自己再注册一次同 kind，见上方说明。
-      if (hasBetterSidebar(scoped)) return;
       const tabs = (scoped as ClientContext & { sidebarRightTabs?: ClientContext["sidebarRightTabs"] }).sidebarRightTabs;
       if (tabs === undefined || typeof tabs.register !== "function") return;
       return tabs.register({
@@ -166,18 +164,12 @@ function registerTabType(ctx: ClientContext): void {
 }
 
 /**
- * 右侧栏 tab 类型只能有一个持有者：dsh-better-sidebar 会把 guide 里
- * `providerId = dsh-better-sidebar:<x>`、`entryId = <x>` 的卡片当成自己的 descriptor，
- * 再用 kind `<x>` 注册一次原生 tab。我们再注册宿主的 tab 类型，宿主就会报
- * “tab kind 已注册”。所以有 better-sidebar 时只走它的 registerTab。
+ * 装了 dsh-better-sidebar 时，再在它的 tab 体系里注册一份。
+ * 两条入口路径都注册：哪条先就绪不确定（better-sidebar 常比本插件晚出现），
+ * 只按“对方是否已就绪”择一，会让入口在时序变化时整条消失。
+ * 两条不会撞车：better-sidebar 只把自己 `dsh-better-sidebar:<id>::<id>` 形状的卡片
+ * 当成它的 descriptor，我们的 `dsh-compact-cat::compact-cat` 不会被它认领。
  */
-/** 当前上下文里有没有 dsh-better-sidebar。 */
-function hasBetterSidebar(ctx: ClientContext): boolean {
-  const face = (ctx as ClientContext & { betterSidebar?: BetterSidebarFace }).betterSidebar;
-  return face !== undefined && typeof face.registerTab === "function";
-}
-
-/** 装了 dsh-better-sidebar 时，在它的 tab 体系里注册入口（这是唯一的右侧栏入口）。 */
 function registerBetterSidebar(ctx: ClientContext): void {
   withService(
     ctx,
