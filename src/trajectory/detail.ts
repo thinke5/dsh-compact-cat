@@ -46,7 +46,8 @@ export function buildDetail(
   };
   const payload = event.data ?? {};
   if (typeof payload.arguments === "string") view.arguments = payload.arguments;
-  else if (payload.arguments !== undefined) view.arguments = JSON.stringify(payload.arguments, null, 2);
+  else if (payload.arguments !== undefined)
+    view.arguments = JSON.stringify(payload.arguments, null, 2);
   if (content.length > 0) view.result = content;
   if (options.subCallId !== undefined) view.label = `${view.label} · ${options.subCallId}`;
   view.raw = JSON.stringify({ ...event, surfaceOp: surfaceOf(event).surfaceOp }, null, 2);
@@ -57,7 +58,11 @@ export function buildDetail(
   }
   const call = typeof payload.arguments === "string" ? payload.arguments : "";
   const name = typeof payload.name === "string" ? payload.name : "";
-  view.tokens = { input: content.length > 0 ? estimateText(content) + ROLE_OVERHEAD : estimateToolCall(name, call), output: 0 };
+  view.tokens = {
+    input:
+      content.length > 0 ? estimateText(content) + ROLE_OVERHEAD : estimateToolCall(name, call),
+    output: 0,
+  };
   const blocks = blocksOf(message);
   if (blocks.length === 0 && Object.keys(payload).length > 0) {
     view.result = JSON.stringify(payload, null, 2);

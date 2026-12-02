@@ -74,7 +74,12 @@ export interface ClientContext {
       kind: string;
       title: (address: string) => string;
       priority?: "extension" | "builtin" | "fallback";
-      guide?: readonly { id: string; order: number; title: () => string; description?: () => string }[];
+      guide?: readonly {
+        id: string;
+        order: number;
+        title: () => string;
+        description?: () => string;
+      }[];
     }): Disposable;
   };
   sidebarRight?: SidebarRightFace;
@@ -182,7 +187,9 @@ function registerTabType(ctx: ClientContext): void {
     ctx,
     ["sidebarRightTabs"],
     (scoped) => {
-      const tabs = (scoped as ClientContext & { sidebarRightTabs?: ClientContext["sidebarRightTabs"] }).sidebarRightTabs;
+      const tabs = (
+        scoped as ClientContext & { sidebarRightTabs?: ClientContext["sidebarRightTabs"] }
+      ).sidebarRightTabs;
       if (tabs === undefined || typeof tabs.register !== "function") return;
       return tabs.register({
         id: TAB_ID,
@@ -211,7 +218,8 @@ function registerBetterSidebar(ctx: ClientContext): void {
     ctx,
     ["betterSidebar"],
     (scoped) => {
-      const better = (scoped as ClientContext & { betterSidebar?: BetterSidebarFace }).betterSidebar;
+      const better = (scoped as ClientContext & { betterSidebar?: BetterSidebarFace })
+        .betterSidebar;
       if (better === undefined || typeof better.registerTab !== "function") return;
       return better.registerTab({
         id: BETTER_TAB_KIND,
@@ -237,9 +245,7 @@ export function apply(ctx: ClientContext): void {
       ctx.slots.inject("sidebar.right.pane.tab", () =>
         ctx.slots.register(
           { name: "sidebar.right.pane.tab", key: TAB_ID, locale: NAMESPACE },
-          (props: Injected) => (
-            <TabErrorBoundary>{viewOf(props, ctx)}</TabErrorBoundary>
-          ),
+          (props: Injected) => <TabErrorBoundary>{viewOf(props, ctx)}</TabErrorBoundary>,
         ),
       ),
     "compact-cat: sidebar",

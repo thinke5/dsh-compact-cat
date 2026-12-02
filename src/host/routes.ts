@@ -130,7 +130,10 @@ function guarded<T>(label: string, read: () => T): T | undefined {
   }
 }
 
-export function createRoutes(store: Store, recentTurns: number): { path: string; answer(request: Request): Response }[] {
+export function createRoutes(
+  store: Store,
+  recentTurns: number,
+): { path: string; answer(request: Request): Response }[] {
   return [
     {
       path: LIST_PATH,
@@ -139,7 +142,9 @@ export function createRoutes(store: Store, recentTurns: number): { path: string;
         if (sessionId === undefined) return json(400, { error: "missing session" });
         const turns = recentTurnsOf(request, recentTurns);
         if (!store.has(sessionId)) return json(404, { error: "session not found" });
-        const snapshot = guarded(`轨迹投影 session=${sessionId} turns=${turns}`, () => store.snapshot(sessionId, turns));
+        const snapshot = guarded(`轨迹投影 session=${sessionId} turns=${turns}`, () =>
+          store.snapshot(sessionId, turns),
+        );
         if (snapshot === undefined) return json(500, { error: "internal" });
         return json(200, snapshot);
       },
@@ -154,7 +159,11 @@ export function createRoutes(store: Store, recentTurns: number): { path: string;
           return json(400, { error: "missing session or seq" });
         }
         const sub = url.searchParams.get("sub");
-        const detail = store.detail(sessionId, seq, sub === null || sub.length === 0 ? undefined : sub);
+        const detail = store.detail(
+          sessionId,
+          seq,
+          sub === null || sub.length === 0 ? undefined : sub,
+        );
         if (detail === undefined) return json(404, { error: "event not found" });
         return json(200, detail);
       },
@@ -179,7 +188,8 @@ function handlerOf(
     const rejection = fence(req, host);
     let response: Response;
     try {
-      response = rejection === undefined ? route.answer(request) : json(rejection, { error: "rejected" });
+      response =
+        rejection === undefined ? route.answer(request) : json(rejection, { error: "rejected" });
     } catch {
       // 读会话失败不能挂起请求：返回 500，错误细节留给日志。
       response = json(500, { error: "internal" });
@@ -241,7 +251,9 @@ export function installRoutes(
   const disposers: (() => void)[] = [];
   const all = [...createRoutes(store, recentTurns), ...extra];
   const fetchRegistry = host.connectionFetch;
-  logger?.info?.(`[compact-cat] 注册入口 fetch=${typeof fetchRegistry?.register} webServer=${typeof host.webServer?.register}`);
+  logger?.info?.(
+    `[compact-cat] 注册入口 fetch=${typeof fetchRegistry?.register} webServer=${typeof host.webServer?.register}`,
+  );
   // 插件自己的落盘日志也跟着记一份：宿主的 logger 在图形启动里看不到。
   const trace = (message: string): void => {
     try {
@@ -250,7 +262,9 @@ export function installRoutes(
       // 诊断写入失败不影响注册。
     }
   };
-  trace(`注册入口 fetch=${typeof fetchRegistry?.register} webServer=${typeof host.webServer?.register}`);
+  trace(
+    `注册入口 fetch=${typeof fetchRegistry?.register} webServer=${typeof host.webServer?.register}`,
+  );
   if (fetchRegistry !== undefined && typeof fetchRegistry.register === "function") {
     for (const route of all) {
       try {
@@ -274,7 +288,11 @@ export function installRoutes(
   if (server !== undefined && typeof server.register === "function") {
     for (const route of all) {
       try {
-        const dispose = server.register({ kind: "exact", path: route.path, handler: handlerOf(host, route) });
+        const dispose = server.register({
+          kind: "exact",
+          path: route.path,
+          handler: handlerOf(host, route),
+        });
         disposers.push(dispose);
         trace(`webServer 路由已注册 ${route.path}`);
       } catch (error) {

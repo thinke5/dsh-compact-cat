@@ -6,19 +6,19 @@ DeepSeek Harness 原位上下文压缩插件。当前为**基础骨架**：保�
 
 ## 现状
 
-| 模块                     | 状态                                                                       |
-| ------------------------ | -------------------------------------------------------------------------- |
-| `src/host/entry.ts`      | 薄入口：解析配置、注册只读轨迹路由、构造引擎；引擎加载失败时回退原版压缩   |
-| `src/host/adapter.ts`    | 上游 DSH 依赖的唯一收敛点                                                  |
-| `src/host/store.ts`      | 轨迹取数：会话事件 → 上下文树、按 seq 取原文（只读）                       |
-| `src/host/routes.ts`     | 只读 HTTP 路由 `/api/compact-cat/trajectory` 与 `/api/compact-cat/detail`  |
-| `src/trajectory/`        | 纯函数投影（轮次 → 工具 / 注入 → 子调用）、token 估算、详情、策略接口骨架 |
-| `src/host/gate.ts`       | 预设接管闸门骨架，仅记录开关，不重写预设                                   |
-| `src/engine/index.ts`    | 引擎骨架，直接继承原版压缩引擎                                             |
-| `src/config/`            | 插件私有配置键（`takeoverPresets`、`inspectorEnabled`、`recentTurns`）     |
-| `src/client/`            | 右侧栏“压缩轨迹”tab：上下文树、统计、详情弹层、按需拉原文                  |
-| `src/cli.ts`             | 命令行骨架                                                                 |
-| `tests/`                 | 配置、投影与路由的单元测试                                                 |
+| 模块                  | 状态                                                                      |
+| --------------------- | ------------------------------------------------------------------------- |
+| `src/host/entry.ts`   | 薄入口：解析配置、注册只读轨迹路由、构造引擎；引擎加载失败时回退原版压缩  |
+| `src/host/adapter.ts` | 上游 DSH 依赖的唯一收敛点                                                 |
+| `src/host/store.ts`   | 轨迹取数：会话事件 → 上下文树、按 seq 取原文（只读）                      |
+| `src/host/routes.ts`  | 只读 HTTP 路由 `/api/compact-cat/trajectory` 与 `/api/compact-cat/detail` |
+| `src/trajectory/`     | 纯函数投影（轮次 → 工具 / 注入 → 子调用）、token 估算、详情、策略接口骨架 |
+| `src/host/gate.ts`    | 预设接管闸门骨架，仅记录开关，不重写预设                                  |
+| `src/engine/index.ts` | 引擎骨架，直接继承原版压缩引擎                                            |
+| `src/config/`         | 插件私有配置键（`takeoverPresets`、`inspectorEnabled`、`recentTurns`）    |
+| `src/client/`         | 右侧栏“压缩轨迹”tab：上下文树、统计、详情弹层、按需拉原文                 |
+| `src/cli.ts`          | 命令行骨架                                                                |
+| `tests/`              | 配置、投影与路由的单元测试                                                |
 
 ## 一期：压缩轨迹
 

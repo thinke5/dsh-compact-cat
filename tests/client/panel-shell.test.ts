@@ -19,7 +19,10 @@ describe("侧栏 tab 主体", () => {
   });
 
   it("外壳本身带 cc-panel-host 容器", async () => {
-    const launcher = readFileSync(new URL("../../src/client/LauncherPanel.tsx", import.meta.url), "utf8");
+    const launcher = readFileSync(
+      new URL("../../src/client/LauncherPanel.tsx", import.meta.url),
+      "utf8",
+    );
     expect(launcher).toContain('className="cc-panel-host"');
   });
 });

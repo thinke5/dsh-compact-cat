@@ -5,10 +5,15 @@
  */
 import { Component, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ComponentType, ReactNode } from "react";
-import type { ContextItem, DetailView, TrajectorySnapshot, TurnNode } from "../trajectory/types.js";
+import type { ContextItem, DetailView, TrajectorySnapshot } from "../trajectory/types.js";
 import { fetchDetail, fetchSnapshot } from "./api.js";
+import { DOCK_DEFAULT, Icon, SplitHandle } from "./chrome.js";
+import { detailHead } from "./detail-label.js";
+import { defaultOpenTurns, reconcileOpenTurns } from "./turn-state.js";
+import { LoadEarlier, TurnBlock, formatTokens } from "./turns.js";
 import { en, zh, type LocaleKey } from "./locales.js";
-import { styles } from "./styles.js";
+// 样式是独立 CSS 文件，`?inline` 取回原文；`vp pack` 不认 `?raw`，用途等价。
+import styles from "./styles.css?inline";
 
 /** 侧栏会话上下文：宿主通过 slot 注入；没有时面板提示未选中会话。 */
 export interface SidebarTabInfo {
@@ -26,6 +31,11 @@ export interface ViewProps {
 
 type Translator = (key: LocaleKey) => string;
 
+/** 每次翻页追加的轮数。 */
+const PAGE = 20;
+/** 默认展开的轮数：只有最新一轮展开，前面几轮仍逐条列出，但各自收起。 */
+const DEFAULT_OPEN_TURNS = 1;
+
 /** 界面语言跟随宿主 <html lang>；未匹配到中文时用英文。 */
 function translator(): Translator {
   const lang = typeof document === "undefined" ? "zh" : document.documentElement.lang;
@@ -33,17 +43,14 @@ function translator(): Translator {
   return (key) => (dict as Record<string, string>)[key] ?? key;
 }
 
-function formatTokens(value: number): string {
-  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(2)}m`;
-  if (value >= 10_000) return `${(value / 1000).toFixed(1)}k`;
-  return String(value);
-}
+/** 条长上限（px）。 */
+const BAR_MAX = 52;
 
 /** 条长按对数刻度：一条 10k 的结和一条 10 的注入在同一屏上都看得见。 */
 function barWidth(tokens: number, max: number): number {
   if (tokens <= 0) return 1;
   const scaled = Math.log10(tokens + 1) / Math.log10(Math.max(max, 10) + 1);
-  return Math.max(2, Math.round(scaled * 52));
+  return Math.max(2, Math.round(scaled * BAR_MAX));
 }
 
 function colorOf(item: ContextItem): string {
@@ -58,6 +65,15 @@ function badgeLabel(item: ContextItem, t: Translator): string[] {
   if (item.children.length > 0) return [`${item.children.length} ${t("badge.children")}`];
   if (item.ref.seq >= 0) return [];
   return [];
+}
+
+/**
+ * 行首 tag 的文本：注入类显示注入名（agent-instructions 等），
+ * 工具调用与子调用显示工具名（bash / read …）。没有就不显示。
+ */
+function tagText(item: ContextItem): string | undefined {
+  if (item.kind === "inject" || item.kind === "call" || item.kind === "sub") return item.tool;
+  return undefined;
 }
 
 /** 可见性、报错、子调用数的徽标。 */
@@ -128,85 +144,20 @@ function Row({ item, depth, max, selected, expanded, onToggle, onSelect, t }: Ro
           {collapsible ? (expanded ? "▾" : "▸") : ""}
         </span>
         <span className="cc-dot" style={{ background: colorOf(item) }} />
-        {item.kind === "inject" && item.tool !== undefined ? <span className="cc-badge">{item.tool}</span> : null}
+        {tagText(item) !== undefined ? <span className="cc-tag">{tagText(item)}</span> : null}
         <span className="cc-label" title={item.label}>
           {item.label}
         </span>
         <Badges item={item} t={t} />
       </div>
       <div className="cc-barwrap" title={`${tokens} tok`}>
-        <span className="cc-barvis" style={{ width: `${barWidth(tokens, max)}px`, background: colorOf(item) }} />
+        <span
+          className="cc-barvis"
+          style={{ width: `${barWidth(tokens, max)}px`, background: colorOf(item) }}
+        />
         <span className="cc-num">{formatTokens(tokens)}</span>
       </div>
     </div>
-  );
-}
-
-interface TurnProps {
-  turn: TurnNode;
-  t: Translator;
-  collapsed: boolean;
-  expandedIds: ReadonlySet<string>;
-  selectedId: string | undefined;
-  max: number;
-  onToggleTurn: (turn: number) => void;
-  onToggle: (id: string) => void;
-  onSelect: (item: ContextItem) => void;
-}
-
-function TurnBlock({ turn, t, collapsed, expandedIds, selectedId, max, onToggleTurn, onToggle, onSelect }: TurnProps) {
-  const note = turn.note.length > 0 ? turn.note : "";
-  return (
-    <>
-      <div
-        className="cc-row"
-        data-kind="turn"
-        onClick={() => onToggleTurn(turn.turn)}
-        role="row"
-        tabIndex={0}
-        onKeyDown={(event) => {
-          if (event.key === "Enter") onToggleTurn(turn.turn);
-        }}
-      >
-        <div className="cc-main">
-          <span className="cc-caret">{collapsed ? "▸" : "▾"}</span>
-          <span className="cc-label" title={note}>
-            {`${t("turn.note")} ${turn.turn} · ${note}`}
-          </span>
-        </div>
-        <div className="cc-barwrap">
-          <span className="cc-num">{formatTokens(turn.closeTokens)}</span>
-        </div>
-      </div>
-      {collapsed ? null : (
-        <>
-          <div className="cc-row" data-kind="carry" data-depth="1">
-            <div className="cc-main">
-              <span className="cc-caret" />
-              <span className="cc-label">
-                {`${t("carry.label")} ${formatTokens(turn.openTokens)} · ${t("carry.note")}`}
-              </span>
-            </div>
-            <div className="cc-barwrap">
-              <span className="cc-num">{formatTokens(turn.openTokens)}</span>
-            </div>
-          </div>
-          {turn.items.map((item) => (
-            <TurnItem
-              key={item.id}
-              item={item}
-              depth={1}
-              t={t}
-              expandedIds={expandedIds}
-              selectedId={selectedId}
-              max={max}
-              onToggle={onToggle}
-              onSelect={onSelect}
-            />
-          ))}
-        </>
-      )}
-    </>
   );
 }
 
@@ -276,7 +227,15 @@ function Stats({ snapshot, t }: { snapshot: TrajectorySnapshot; t: Translator })
 }
 
 /** 详情面板：参数、原始 JSON、结果都是按文本渲染的纯文本。 */
-function DetailBody({ detail, t, item }: { detail: DetailView; t: Translator; item?: ContextItem }) {
+function DetailBody({
+  detail,
+  t,
+  item,
+}: {
+  detail: DetailView;
+  t: Translator;
+  item?: ContextItem;
+}) {
   const [tab, setTab] = useState("detail");
   const tabs: [string, LocaleKey][] = [
     ["detail", "detail.tab.detail"],
@@ -288,7 +247,13 @@ function DetailBody({ detail, t, item }: { detail: DetailView; t: Translator; it
     <>
       <div className="cc-tabs">
         {tabs.map(([key, label]) => (
-          <button key={key} type="button" className="cc-tab" data-on={tab === key ? "true" : "false"} onClick={() => setTab(key)}>
+          <button
+            key={key}
+            type="button"
+            className="cc-tab"
+            data-on={tab === key ? "true" : "false"}
+            onClick={() => setTab(key)}
+          >
             {t(label)}
           </button>
         ))}
@@ -313,7 +278,9 @@ function DetailBody({ detail, t, item }: { detail: DetailView; t: Translator; it
       {tab === "raw" ? <pre className="cc-pre">{detail.raw ?? ""}</pre> : null}
       {tab === "result" ? (
         <>
-          {detail.shadowed !== undefined ? <div className="cc-note">{t("detail.shadowed")}</div> : null}
+          {detail.shadowed !== undefined ? (
+            <div className="cc-note">{t("detail.shadowed")}</div>
+          ) : null}
           <pre className="cc-pre">{detail.shadowed ?? detail.result ?? t("detail.noResult")}</pre>
         </>
       ) : null}
@@ -321,24 +288,22 @@ function DetailBody({ detail, t, item }: { detail: DetailView; t: Translator; it
   );
 }
 
-/** 详情区：未选中时提示点击，选中后按需拉原文。 */
+/** 详情区：高度由外面的分隔线决定，内部撑满滚动。 */
 function DetailDock({
   sessionId,
   item,
   t,
-  expanded,
   onClose,
 }: {
   sessionId: string;
-  item: ContextItem | undefined;
+  item: ContextItem;
   t: Translator;
-  expanded: boolean;
   onClose: () => void;
 }) {
   const [detail, setDetail] = useState<DetailView | undefined>();
   const [failed, setFailed] = useState(false);
-  const seq = item?.ref.seq;
-  const sub = item?.ref.subCallId;
+  const seq = item.ref.seq;
+  const sub = item.ref.subCallId;
   useEffect(() => {
     setDetail(undefined);
     setFailed(false);
@@ -350,19 +315,25 @@ function DetailDock({
         if (!controller.signal.aborted) setFailed(true);
       });
     return () => controller.abort();
-  }, [sessionId, seq, sub, expanded]);
+  }, [sessionId, seq, sub]);
   return (
-    <div className="cc-dock" data-open={expanded ? "true" : "false"}>
+    <div className="cc-dock">
       <section className="cc-detail" aria-label={t("detail.title")}>
-        <div className="cc-bar">
-          <span className="cc-sub">{item?.label ?? t("detail.none")}</span>
-          <button type="button" className="cc-btn" onClick={onClose}>
-            {t("detail.close")}
+        <div className="cc-bar cc-dockbar">
+          <span className="cc-sub cc-dockhead" title={item.label}>
+            {detailHead(item.label, t("detail.title"))}
+          </span>
+          <button
+            type="button"
+            className="cc-iconbtn cc-dockclose"
+            aria-label={t("detail.close")}
+            title={t("detail.close")}
+            onClick={onClose}
+          >
+            <Icon name="close" />
           </button>
         </div>
-        {item === undefined ? (
-          <div className="cc-empty">{t("detail.none")}</div>
-        ) : failed ? (
+        {failed ? (
           <div className="cc-error">{t("detail.failed")}</div>
         ) : detail === undefined ? (
           <div className="cc-empty">{t("detail.loading")}</div>
@@ -374,13 +345,17 @@ function DetailDock({
   );
 }
 
-function useTrajectory(sessionId: string | undefined, loadTurns: number, visible: boolean) {
+/**
+ * 取数：轮询宿主只读路由。
+ *
+ * `turns` 是本面板“再加几轮”的偏移量，0 表示走宿主配置的默认窗口。
+ */
+function useTrajectory(sessionId: string | undefined, visible: boolean) {
   const [snapshot, setSnapshot] = useState<TrajectorySnapshot | undefined>();
   // 保存失败原因（状态码或网络错误），面板据此给出可读的诊断。
   const [error, setError] = useState<string | undefined>();
-  const [turns, setTurns] = useState(loadTurns);
+  const [turns, setTurns] = useState(0);
   const reload = useRef(0);
-  useEffect(() => setTurns(loadTurns), [loadTurns]);
   useEffect(() => {
     if (sessionId === undefined) {
       setSnapshot(undefined);
@@ -392,7 +367,12 @@ function useTrajectory(sessionId: string | undefined, loadTurns: number, visible
     let timer: ReturnType<typeof setTimeout> | undefined;
     const tick = async (): Promise<void> => {
       try {
-        const next = await fetchSnapshot((input, init) => fetch(input, init), sessionId, turns, controller.signal);
+        const next = await fetchSnapshot(
+          (input, init) => fetch(input, init),
+          sessionId,
+          turns === 0 ? 0 : PAGE + turns,
+          controller.signal,
+        );
         if (controller.signal.aborted) return;
         setSnapshot(next);
         setError(undefined);
@@ -444,7 +424,11 @@ function createBoundary(): ComponentType<BoundaryProps> {
     }
 
     override render(): ReactNode {
-      return this.state.failed ? <div className="cc-empty">{en["state.error"]}</div> : this.props.children;
+      return this.state.failed ? (
+        <div className="cc-empty">{en["state.error"]}</div>
+      ) : (
+        this.props.children
+      );
     }
   };
 }
@@ -460,40 +444,67 @@ export function TabErrorBoundary(props: BoundaryProps): ReactNode {
 
 export function TrajectoryView({ sessionId, openTab, visible = true }: ViewProps) {
   const t = useMemo(translator, []);
-  // 首屏轮数由 host 配置决定：第一次拿到快照后按它请求同样的窗口。
-  const { snapshot, error, setTurns, reload } = useTrajectory(sessionId, 20, visible);
-  const [collapsedTurns, setCollapsedTurns] = useState<ReadonlySet<number>>(new Set());
+  // 轮数 0 表示宿主配置的默认窗口；翻页在 useTrajectory 里换算成追加量。
+  const { snapshot, error, setTurns, reload } = useTrajectory(sessionId, visible);
+  // 展开的轮次集合：在里面就展开。默认只有最新一轮，见下面的对账 effect。
+  const [openTurns, setOpenTurns] = useState<ReadonlySet<number>>(new Set());
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(new Set());
   const [selected, setSelected] = useState<ContextItem | undefined>();
-  const [dense, setDense] = useState(true);
+  const [dock, setDock] = useState(DOCK_DEFAULT);
   const dialog = useRef<HTMLDialogElement | null>(null);
   const [dialogDetail, setDialogDetail] = useState<DetailView | undefined>();
   useEffect(() => {
     setDialogDetail(undefined);
     if (selected === undefined || sessionId === undefined) return;
     const controller = new AbortController();
-    fetchDetail((input, init) => fetch(input, init), sessionId, selected.ref.seq, selected.ref.subCallId, controller.signal)
+    fetchDetail(
+      (input, init) => fetch(input, init),
+      sessionId,
+      selected.ref.seq,
+      selected.ref.subCallId,
+      controller.signal,
+    )
       .then((value) => setDialogDetail(value))
       .catch(() => undefined);
     return () => controller.abort();
   }, [selected, sessionId]);
 
+  const loaded = useMemo(() => snapshot?.turns ?? [], [snapshot]);
   const allItems = useMemo(() => {
     const items: ContextItem[] = [];
-    for (const turn of snapshot?.turns ?? []) {
+    for (const turn of loaded) {
       for (const item of turn.items) {
         items.push(item, ...item.children);
       }
     }
     return items;
-  }, [snapshot]);
+  }, [loaded]);
   const max = useMemo(
     () => Math.max(10, ...allItems.map((item) => item.tokens.input + (item.resultTokens ?? 0))),
     [allItems],
   );
 
+  // 默认展开最新的 DEFAULT_OPEN_TURNS 轮；对账规则见 `turn-state.ts`。
+  // 快照到达后按“新轮次用默认规则、已见轮次保留用户选择”算一次完整结果再写入，
+  // 不在 updater 里边读边改 ref：updater 可能在渲染阶段才求值，读到的会是已经更新过的 ref。
+  const seen = useRef<ReadonlySet<number>>(new Set());
+  const seenKey = useRef("");
+  const openTurnsRef = useRef<ReadonlySet<number>>(openTurns);
+  openTurnsRef.current = openTurns;
+  useEffect(() => {
+    const turns = loaded.map((turn) => turn.turn);
+    if (turns.length === 0) return;
+    const key = turns.join(",");
+    // 同一批轮次只对账一次：effect 重跑（严格模式）时不能再把用户的选择冲掉。
+    if (key === seenKey.current) return;
+    const next = reconcileOpenTurns(turns, seen.current, openTurnsRef.current, DEFAULT_OPEN_TURNS);
+    seen.current = new Set(turns);
+    seenKey.current = key;
+    setOpenTurns(next);
+  }, [loaded]);
+
   const toggleTurn = useCallback((turn: number) => {
-    setCollapsedTurns((current) => {
+    setOpenTurns((current) => {
       const next = new Set(current);
       if (next.has(turn)) next.delete(turn);
       else next.add(turn);
@@ -512,7 +523,7 @@ export function TrajectoryView({ sessionId, openTab, visible = true }: ViewProps
 
   if (sessionId === undefined) {
     return (
-      <div className="cc-root" data-density={dense ? "compact" : "comfort"}>
+      <div className="cc-root" data-density="compact">
         <style>{styles}</style>
         <div className="cc-empty">
           <div>{t("empty.hint")}</div>
@@ -526,55 +537,58 @@ export function TrajectoryView({ sessionId, openTab, visible = true }: ViewProps
     );
   }
 
-  const loaded = snapshot?.turns ?? [];
+  const expandAll = (): void => {
+    // 展开放开所有轮次与父调用。
+    setOpenTurns(new Set(loaded.map((turn) => turn.turn)));
+    setExpandedIds(
+      new Set(allItems.filter((item) => item.children.length > 0).map((item) => item.id)),
+    );
+  };
+  const collapseAll = (): void => {
+    // 折叠把每一轮都收起，只留轮次行。
+    setExpandedIds(new Set());
+    setOpenTurns(new Set());
+  };
+  // 最新一轮也收起时，顶栏按钮就是“展开”。
+  const allCollapsed = [
+    ...defaultOpenTurns(
+      loaded.map((turn) => turn.turn),
+      DEFAULT_OPEN_TURNS,
+    ),
+  ].every((turn) => !openTurns.has(turn));
+  const renderItem = (item: ContextItem, depth: number): ReactNode => (
+    <TurnItem
+      key={item.id}
+      item={item}
+      depth={depth}
+      t={t}
+      expandedIds={expandedIds}
+      selectedId={selected?.id}
+      max={max}
+      onToggle={toggle}
+      onSelect={select}
+    />
+  );
   return (
-    <div className="cc-root" data-density={dense ? "compact" : "comfort"}>
+    <div className="cc-root" data-density="compact">
       <style>{styles}</style>
-      <div className="cc-bar">
-        <span className="cc-title">{t("header.title")}</span>
-        {snapshot !== undefined ? (
-          <span className="cc-sub" title={snapshot.measurement}>
-            {snapshot.session.model ?? ""}
-            {snapshot.session.contextWindow !== undefined
-              ? ` · ${t("session.window")} ${formatTokens(snapshot.session.contextWindow)}`
-              : ""}
-          </span>
-        ) : null}
-        <button
-          type="button"
-          className="cc-btn"
-          onClick={() => {
-            if (loaded.length === 0) return;
-            // 展开只放开父调用；折叠同时收起父调用与所有轮次。
-            setCollapsedTurns(new Set());
-            setExpandedIds(new Set(allItems.filter((item) => item.children.length > 0).map((item) => item.id)));
-          }}
-        >
-          {t("toolbar.expand")}
-        </button>
-        <button
-          type="button"
-          className="cc-btn"
-          onClick={() => {
-            setExpandedIds(new Set());
-            setCollapsedTurns(new Set(loaded.map((turn) => turn.turn)));
-          }}
-        >
-          {t("toolbar.collapse")}
-        </button>
-        <button
-          type="button"
-          className="cc-btn"
-          aria-pressed={dense ? "true" : "false"}
-          onClick={() => setDense((value) => !value)}
-          title={dense ? t("toolbar.comfort") : t("toolbar.density")}
-        >
-          {dense ? t("toolbar.density") : t("toolbar.comfort")}
-        </button>
-      </div>
       {snapshot !== undefined ? <Stats snapshot={snapshot} t={t} /> : null}
       <div className="cc-tool">
-        <div className="cc-list" role="table" aria-label={t("header.title")}>
+        {/* 折叠按钮是列表卡片的顶栏，不是独立浮块：与首行轮次同宽、同底色，图标靠左。 */}
+        <div className="cc-list" role="table" aria-label={t("tab.title")}>
+          <div className="cc-cardbar">
+            <button
+              type="button"
+              className="cc-fold"
+              data-state={allCollapsed ? "collapsed" : "expanded"}
+              aria-pressed={allCollapsed ? "false" : "true"}
+              aria-label={allCollapsed ? t("toolbar.expand") : t("toolbar.collapse")}
+              title={allCollapsed ? t("toolbar.expand") : t("toolbar.collapse")}
+              onClick={allCollapsed ? expandAll : collapseAll}
+            >
+              <Icon name={allCollapsed ? "collapse" : "expand"} size={17} />
+            </button>
+          </div>
           {error !== undefined && snapshot === undefined ? (
             <div className="cc-empty">
               <div className="cc-error">{`${t("state.error")} · ${error}`}</div>
@@ -595,32 +609,42 @@ export function TrajectoryView({ sessionId, openTab, visible = true }: ViewProps
             </div>
           ) : (
             <>
-              <button
-                type="button"
-                className="cc-loadmore"
-                disabled={snapshot.earlierTurns === 0}
-                onClick={() => setTurns((value) => value + 20)}
-              >
-                {snapshot.earlierTurns === 0 ? t("load.done") : `${t("load.older")} · ${t("load.more")} 20 ${t("load.turns")}`}
-              </button>
+              {snapshot.earlierTurns > 0 ? (
+                <LoadEarlier
+                  label={`${t("load.older")} · ${t("load.more")} ${PAGE} ${t("load.turns")}`}
+                  onClick={() => setTurns((value) => value + PAGE)}
+                />
+              ) : null}
               {loaded.map((turn) => (
                 <TurnBlock
                   key={turn.turn}
                   turn={turn}
                   t={t}
-                  collapsed={collapsedTurns.has(turn.turn)}
+                  // 默认只展开最新一轮；前面几轮逐条列出，但收起。
+                  collapsed={!openTurns.has(turn.turn)}
                   expandedIds={expandedIds}
                   selectedId={selected?.id}
                   max={max}
+                  renderItem={renderItem}
                   onToggleTurn={toggleTurn}
-                  onToggle={toggle}
-                  onSelect={select}
                 />
               ))}
             </>
           )}
         </div>
-        <DetailDock sessionId={sessionId} item={selected} t={t} expanded={selected !== undefined} onClose={() => setSelected(undefined)} />
+        {selected === undefined ? null : (
+          <>
+            <SplitHandle height={dock} onResize={setDock} label={t("split.resize")} />
+            <div className="cc-dockslot" style={{ height: dock }}>
+              <DetailDock
+                sessionId={sessionId}
+                item={selected}
+                t={t}
+                onClose={() => setSelected(undefined)}
+              />
+            </div>
+          </>
+        )}
       </div>
       <dialog
         ref={dialog}
@@ -643,21 +667,6 @@ export function TrajectoryView({ sessionId, openTab, visible = true }: ViewProps
           )}
         </div>
       </dialog>
-      <div className="cc-bar">
-        <button
-          type="button"
-          className="cc-btn"
-          disabled={selected === undefined}
-          onClick={(event) => {
-            // 用事件目标所在的文档取 dialog：ref 在不同宿主渲染模式下不保证被赋值。
-            const box = (event.currentTarget as HTMLElement).ownerDocument.querySelector("dialog.cc-dialog");
-            if (box instanceof HTMLDialogElement && !box.open) box.showModal();
-          }}
-        >
-          {t("detail.open")}
-        </button>
-        {snapshot?.measurement === "estimate" ? <span className="cc-sub">{t("measure.notice")}</span> : null}
-      </div>
     </div>
   );
 }

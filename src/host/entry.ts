@@ -113,16 +113,29 @@ function installTrajectory(ctx: any, config: any): void {
       const webServer = optionalService(scoped, "webServer");
       // 用外层 ctx 读连接服务：`scoped` 是 inject 回调的上下文，它的 `ctx` 指向注入
       // 作用域，拿到的 connection 与浏览器请求实际分发用的不是同一套作用域。
-      const connection = optionalService(ctx, "connection") ?? optionalService(scoped, "connection");
+      const connection =
+        optionalService(ctx, "connection") ?? optionalService(scoped, "connection");
       const dispose = installRoutes(
         { webServer, connection, connectionFetch: connection?.fetch },
         store,
         settings.recentTurns,
         scoped.logger ?? ctx.logger,
-        [{ path: "/api/compact-cat/diag", answer: () => new Response(JSON.stringify({ logs: diagnostics() }), { status: 200, headers: { "content-type": "application/json; charset=utf-8" } }) }],
+        [
+          {
+            path: "/api/compact-cat/diag",
+            answer: () =>
+              new Response(JSON.stringify({ logs: diagnostics() }), {
+                status: 200,
+                headers: { "content-type": "application/json; charset=utf-8" },
+              }),
+          },
+        ],
       );
       const faces = hostFaces(scoped);
-      remember(ctx, `路由已装配 webServer=${faces.webServer} connection=${faces.connection} fetch面=${typeof connection?.fetch?.register}`);
+      remember(
+        ctx,
+        `路由已装配 webServer=${faces.webServer} connection=${faces.connection} fetch面=${typeof connection?.fetch?.register}`,
+      );
       return dispose;
     };
     if (typeof ctx.inject === "function") {
@@ -144,7 +157,10 @@ class CompactCatEntry {
   static inject = ["sessions"];
   static Config = Schema ?? Stock?.Config ?? Engine?.Config;
 
-  constructor(readonly ctx: any, readonly config: any) {}
+  constructor(
+    readonly ctx: any,
+    readonly config: any,
+  ) {}
 
   /**
    * 唯一入口。加载器用 `unwrapExports(module)` 拿到本类的**实例**当插件对象

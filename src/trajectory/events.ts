@@ -48,7 +48,9 @@ export function messageOf(event: RawEvent): RawMessage | undefined {
   const nested = payload.message;
   if (nested && typeof nested === "object") return nested as RawMessage;
   const hasMessageFields =
-    payload.role !== undefined || Array.isArray(payload.content) || payload.toolCallId !== undefined;
+    payload.role !== undefined ||
+    Array.isArray(payload.content) ||
+    payload.toolCallId !== undefined;
   if (!hasMessageFields) return undefined;
   return payload as RawMessage;
 }

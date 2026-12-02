@@ -9,7 +9,18 @@
  * - 本轮第 1 个 step 内的 surface 工件计入“起点可见”（系统提示词 + 工具 schema + 历史），
  *   之后 step 的工件计入“本轮新增”。
  */
-import { textOf, blocksOf, messageOf, oneLine, isReplace, shadowRangeOf, isCompaction, data, type RawEvent, type RawMessage } from "./events.js";
+import {
+  textOf,
+  blocksOf,
+  messageOf,
+  oneLine,
+  isReplace,
+  shadowRangeOf,
+  isCompaction,
+  data,
+  type RawEvent,
+  type RawMessage,
+} from "./events.js";
 import { estimateMessage, estimateText, estimateToolCall } from "./estimate.js";
 import type {
   ContextItem,
@@ -81,7 +92,11 @@ function replacedSeqs(events: readonly RawEvent[]): Set<number> {
 }
 
 /** 一段被压缩区间的原始 token；用来让“本轮新增”与“累计可见”对账。 */
-function rangeTokens(events: readonly RawEvent[], meter: ProjectOptions["meter"], range: { start: number; end: number }): number {
+function rangeTokens(
+  events: readonly RawEvent[],
+  meter: ProjectOptions["meter"],
+  range: { start: number; end: number },
+): number {
   let total = 0;
   for (const event of events) {
     if (event.seq < range.start || event.seq > range.end) continue;
@@ -202,7 +217,14 @@ function describeCall(tool: string, args: string): string {
     const value = parsed?.[key];
     return typeof value === "string" && value.length > 0 ? value : undefined;
   };
-  return pick("description") ?? pick("file_path") ?? pick("path") ?? pick("command") ?? pick("pattern") ?? tool;
+  return (
+    pick("description") ??
+    pick("file_path") ??
+    pick("path") ??
+    pick("command") ??
+    pick("pattern") ??
+    tool
+  );
 }
 
 function labelOf(tool: string, args: string): string {
@@ -276,7 +298,10 @@ function makeItem(
   };
 }
 
-function messageKind(event: RawEvent): { kind: ContextItem["kind"]; inject?: { kind: string; label: string } } {
+function messageKind(event: RawEvent): {
+  kind: ContextItem["kind"];
+  inject?: { kind: string; label: string };
+} {
   if (event.type === "system/message") return { kind: "assistant" };
   if (event.type === "developer/message") return { kind: "inject" };
   if (event.type === "assistant/message") return { kind: "assistant" };
@@ -291,7 +316,8 @@ function attachMessage(state: BuildState, event: RawEvent, turn: TurnState): voi
   const text = textOf(message);
   const tokens = tokensOf(event, state.meter);
   const placement = placementOf(event);
-  const parent = placement.callId === undefined ? undefined : findCall(state, turn, placement.callId);
+  const parent =
+    placement.callId === undefined ? undefined : findCall(state, turn, placement.callId);
   const tool = typeof data(event).name === "string" ? (data(event).name as string) : undefined;
 
   const kind = messageKind(event);
@@ -302,7 +328,11 @@ function attachMessage(state: BuildState, event: RawEvent, turn: TurnState): voi
       parent.item.isError = message?.isError === true;
       // 结果被替换只影响结果本身；调用条目仍可见，详情里单独标出结果已压缩。
       if (state.replaced.has(event.seq)) {
-        parent.item.resultShadowed = { ref: { seq: event.seq, callId: placement.callId }, tokens, isError: message?.isError === true };
+        parent.item.resultShadowed = {
+          ref: { seq: event.seq, callId: placement.callId },
+          tokens,
+          isError: message?.isError === true,
+        };
       }
     }
     return;
@@ -315,7 +345,10 @@ function attachMessage(state: BuildState, event: RawEvent, turn: TurnState): voi
     item = makeItem(event, "inject", inject.label, tokens, { tool: inject.kind });
   } else if (event.type === "tool/result") {
     // 找不到对应调用的结果（例如调用不在已加载范围）单独成条，按工具名标注。
-    item = makeItem(event, "call", tool ? `${tool} 结果` : "工具结果", tokens, { tool: "tool", isError: message?.isError === true });
+    item = makeItem(event, "call", tool ? `${tool} 结果` : "工具结果", tokens, {
+      tool: "tool",
+      isError: message?.isError === true,
+    });
     item.label = oneLine(text, 48) || item.label;
   } else {
     item = makeItem(event, "assistant", oneLine(text, 48) || "助手输出", tokens);
@@ -348,7 +381,8 @@ function attachCall(state: BuildState, event: RawEvent, turn: TurnState): void {
 
 function attachSub(state: BuildState, event: RawEvent, turn: TurnState): void {
   const placement = placementOf(event);
-  const parent = placement.callId === undefined ? undefined : findCall(state, turn, placement.callId);
+  const parent =
+    placement.callId === undefined ? undefined : findCall(state, turn, placement.callId);
   const subCallId = placement.subCallId;
   if (!parent || subCallId === undefined || parent.children.has(subCallId)) return;
   const payload = data(event);
@@ -365,7 +399,8 @@ function attachSub(state: BuildState, event: RawEvent, turn: TurnState): void {
     isError: payload.isError === true,
     children: [],
   };
-  if (!child.visible) child.shadowed = [{ ref: child.ref, tokens: child.tokens, isError: child.isError === true }];
+  if (!child.visible)
+    child.shadowed = [{ ref: child.ref, tokens: child.tokens, isError: child.isError === true }];
   parent.children.set(subCallId, child);
   parent.item.children.push(child);
   state.subs_count += 1;
@@ -402,14 +437,16 @@ function collectEvent(state: BuildState, event: RawEvent, currentTurn: number): 
     }
     const range = shadowRangeOf(event);
     const turn = range === undefined ? undefined : state.turns.get(turnNumber);
-    if (range !== undefined && turn !== undefined) turn.removed += rangeTokens(state.events, state.meter, range);
+    if (range !== undefined && turn !== undefined)
+      turn.removed += rangeTokens(state.events, state.meter, range);
     // 压缩摘要本身是模型可见的一条消息，继续往下挂到树上。
     if (!isCompaction(event)) return turnNumber;
   } else if (isCompaction(event)) {
     state.compactions += 1;
     const range = shadowRangeOf(event);
     const turn = range === undefined ? undefined : state.turns.get(turnNumber);
-    if (range !== undefined && turn !== undefined) turn.removed += rangeTokens(state.events, state.meter, range);
+    if (range !== undefined && turn !== undefined)
+      turn.removed += rangeTokens(state.events, state.meter, range);
     if (range !== undefined) state.pendingShadow.add(event.seq);
   }
   if (!SURFACE_TYPES.has(event.type) || turnNumber === 0) return undefined;
@@ -468,7 +505,9 @@ function summarizeTurns(state: BuildState, systemTokens: number): TurnNode[] {
 /** 调用类条目的结果 token 与调用本身的参数 token 分开累计。 */
 function sumResults(item: ContextItem): number {
   const own = item.resultTokens ?? 0;
-  return own + item.children.reduce((total, child) => total + sum(child.tokens) + sumResults(child), 0);
+  return (
+    own + item.children.reduce((total, child) => total + sum(child.tokens) + sumResults(child), 0)
+  );
 }
 
 /** 给调用与子调用挂上策略判定：一期只有 noop/keep，判定恒为 defer。 */
@@ -508,7 +547,10 @@ function deferStat(items: readonly ContextItem[]): TrajectorySnapshot["defer"] {
 }
 
 /** 只保留最近 N 轮；N 为 0 或负数表示全部。 */
-function windowTurns(turns: TurnNode[], recentTurns: number | undefined): { visible: TurnNode[]; earlier: number } {
+function windowTurns(
+  turns: TurnNode[],
+  recentTurns: number | undefined,
+): { visible: TurnNode[]; earlier: number } {
   if (recentTurns === undefined || recentTurns <= 0 || turns.length <= recentTurns) {
     return { visible: turns, earlier: 0 };
   }
@@ -534,10 +576,14 @@ export function projectTrajectory(
   };
   collect(state);
   const system: SystemCost = {
-    tokens: firstStepTokens(events, options.meter) + firstStepDeveloperTokens(events, options.meter),
+    tokens:
+      firstStepTokens(events, options.meter) + firstStepDeveloperTokens(events, options.meter),
     tools: toolsOf(events),
   };
-  const { visible, earlier } = windowTurns(summarizeTurns(state, system.tokens), options.recentTurns);
+  const { visible, earlier } = windowTurns(
+    summarizeTurns(state, system.tokens),
+    options.recentTurns,
+  );
   const items = visible.flatMap((turn) => turn.items);
   return {
     session: metaOf(events),
@@ -567,7 +613,10 @@ function firstStepTokens(events: readonly RawEvent[], meter: ProjectOptions["met
 }
 
 /** 第 1 个 step 内、首条用户消息之前的 developer/message（工具增量等）也属于系统底噪。 */
-function firstStepDeveloperTokens(events: readonly RawEvent[], meter: ProjectOptions["meter"]): number {
+function firstStepDeveloperTokens(
+  events: readonly RawEvent[],
+  meter: ProjectOptions["meter"],
+): number {
   let tokens = 0;
   let turned = false;
   for (const event of events) {

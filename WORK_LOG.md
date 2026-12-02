@@ -43,6 +43,21 @@
 - 审阅补丁：路由围栏要求回环 Host（防 DNS rebinding）、拒绝 `sec-fetch-site: cross-site`、同源 Origin，并保证读会话抛错时回 500 而不是挂起；错误边界类要显式在构造函数里赋 `state`，不依赖类字段初始化（插件按不同构建目标打包时它会丢）。
 - UI 证据不依赖宿主 GUI 的登录态：用 `lib/client.js` 的真实产物在本地页面里按 `__ModuleLoader__` 约定加载，取数走同一份 host 路由代码（`.tmp/plugin-harness.cjs`、`.tmp/serve-route.ts`，均不入库）。宿主注入的 `useTabInfo` 在浏览器里可以没有，组件必须能退回 `sideSessionId` 直接注入。
 - 侧栏 tab 类型必须用 `sidebarRightTabs.register` 与 `sidebar.right.pane.tab` 两步注册，第二步的键是第一步的 `id`；会话 id 从 slot 注入的 `useTabInfo()`（或直接注入的 `sideSessionId`）取，不在组件里额外依赖宿主服务。
+- 面板外壳最终形态（第二轮截图定稿）：标题栏整行删除（标题、模型 / 窗口文本、“全部历史 / 当前窗口”切换、展开 / 折叠两个图标一并去掉）；统计卡片下方、列表正上方只剩**一个**折叠按钮，同一个按钮按 `allCollapsed` 在两态间切换（`aria-pressed` + 图标翻转 + label 互换），折叠后再点同一个按钮即展开。紧凑 / 舒适开关移除，`data-density` 固定为 `compact`。底部“查看详情”按钮与整条底栏已删，弹层仍留在 DOM 里但不再有入口。
+- 折叠按钮不再单独占一行浮在深色背景上：它成为列表卡片自己的顶栏（`.cc-cardbar`，层 2 底、细下边线、与轮次行同宽，图标靠左、17px），卡片外的深色留白整块消失，视觉上和轮次卡片是一体。按钮本身去掉描边与白底，只用次级文字色，悬停才浮出层 1 的白底。
+- 折叠 / 展开图标改成一对镜像的“箭头向轨道收拢 / 舒展”符号（上行 + 下行箭头），并按状态改行距：展开时两张“行”张开，折叠时挤紧——13px 下靠单一色块分不清两个镜像方向，行距差才是真正可读的区分。图标用 `display:grid` + `row-gap`，因为 32 网格里的顶点会整个落在 viewBox 外（`viewBox` 盖住描边外扩部分，被裁掉）。
+- 顶栏用 `height:24px` 而非 `min-height`：`.cc-list` 是可滚动的定高 flex 项，裸的子项会被压扁，固定高度让顶栏一直完整露出。
+- 样式单独放在 `src/client/styles.css`，组件里写 `import styles from "./styles.css?inline"`，再放进 `<style>{styles}</style>`。**`vp pack`（rolldown）不认 `?raw`**（报 `UNLOADABLE_DEPENDENCY`），`?inline` 才被解析；它在产物里就是把 CSS 原文转义成普通字符串（`var styles_default = ".cc-panel-host {…}"`），不会向页面注入 `<style>`，所以和 `?raw` 在这里等价。类型声明集中在 `src/client/raw.d.ts`。
+- CSS 保持每行一条声明、选择器与 `{` 之间留空格，`tests/client/styles-source.test.ts` 会拦住被压成一行的写法；测试里匹配单条规则时正则为 `\.cc-x\s*\{`。
+- 详情头（`.cc-dockbar`）必须单行不换行：条目 label 可能是一整段助手文字，`.cc-bar` 默认 `flex-wrap:wrap`，一换行就会把 24px 的关闭按钮挤到右边界外、只剩一个空框。现在头部加 `cc-dockbar`（`flex-wrap:nowrap`），标题 `flex:1 1 auto` + 省略号，按钮 `flex:0 0 auto` 且 `line-height:0`，图标在按钮内严格居中（几何实测按钮中心与图标中心重合）。标题文本先用 `detailHead()` 压成一行，空则回退成“条目详情”。
+- 排查这类“按钮消失”不要只看截图：先量 `getBoundingClientRect`。这次两次量错都是复现容器的问题（按钮漏了 `cc-dockclose` 类、手写 `<path>` 漏了 `stroke`），不是样式没生效。
+- 默认视野：前面的轮次照常逐条列出，但各自收起；只有最新一轮展开（`DEFAULT_OPEN_TURNS = 1`）。不做“把前面收成一条”的折叠行——那样会丢掉每个轮次的 token 与轮次标题。开合状态只有一个来源：`openTurns` 集合，在里面就展开。
+- 对账必须“先算后写”：`reconcileOpenTurns(当前快照轮次, 已见轮次, 用户当前选择, keep)` 一次算出完整结果再 `setOpenTurns(next)`。早期写法在 updater 里边读 `seen` 边改 `seen`，而 updater 要到渲染阶段才求值，读到的已经是更新后的 ref，于是首帧就把默认展开冲掉、全部收起；同一批轮次用 `seenKey` 防重（严格模式下 effect 会跑两遍）。
+- 视野切换删掉后，取数只保留一个来源：`turns = 0` 走宿主默认窗口，翻页传 `PAGE + 偏移`；“全部历史”那套 `scope` 状态随之收回，避免留一个切不动的状态。
+- 详情区不再“点一下长出来”：列表与详情之间是一条 `.cc-split` 分隔线（role=separator），拖动改详情高度、双击复位，夹在 [120px, 70% 视口高] 之间；详情框本身是常驻的圆角卡片，高度由外层 `.cc-dockslot` 给出，内部撑满滚动。
+- 行首 tag 必须用自己的 `.cc-tag`，不能借 `.cc-badge`：徽标有内边距与边框，tool 名挂上去会和“已压缩 / 报错”胶囊串样式。注入类显示注入名，工具调用与子调用显示工具名。
+- 行的数值列用 `minmax(0,1fr) min-content`，条长上限仍是 52px 并按对数刻度缩放；写死 64px 会在 360px 宽的侧栏里把标签压成一行只剩半句。
+- 取数里 `turns=0` 表示“宿主默认窗口”，此时**不下发**该参数；早期无条件下发 `turns=20`，把宿主配置的窗口覆盖成了固定值。翻页是追加（`PAGE + 偏移`），“全部历史”请求 500 轮（宿主路由的截断上限，`windowTurns` 对 0 视为全部，所以不能直接传 0）。
 
 ## 环境
 
@@ -60,6 +75,6 @@
 | 项目     | 命令             | 结果                   |
 | -------- | ---------------- | ---------------------- |
 | 类型     | `pnpm typecheck` | 通过                   |
-| 静态检查 | `pnpm lint`      | 38 文件，0 警告 0 错误 |
-| 测试     | `pnpm test`      | 11 文件 46 项通过      |
+| 静态检查 | `pnpm lint`      | 42 文件，0 警告 0 错误 |
+| 测试     | `pnpm test`      | 18 文件 71 项通过      |
 | 构建     | `pnpm build`     | 宿主 + 客户端构建成功  |

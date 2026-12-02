@@ -1,7 +1,13 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vite-plus/test";
-import { createRoutes, DETAIL_PATH, LIST_PATH, installRoutes, type RouteHost } from "../../src/host/routes.js";
+import {
+  createRoutes,
+  DETAIL_PATH,
+  LIST_PATH,
+  installRoutes,
+  type RouteHost,
+} from "../../src/host/routes.js";
 import { createStore } from "../../src/host/store.js";
 
 const fixture = fileURLToPath(new URL("../fixtures/session-mini.jsonl", import.meta.url));
@@ -35,7 +41,11 @@ describe("只读轨迹路由", () => {
   it("列表返回上下文树，并带上会话 id", async () => {
     const response = get(LIST_PATH);
     expect(response.status).toBe(200);
-    const body = (await response.json()) as { session: { id: string }; turns: unknown[]; stats: { calls: number } };
+    const body = (await response.json()) as {
+      session: { id: string };
+      turns: unknown[];
+      stats: { calls: number };
+    };
     expect(body.session.id).toBe("s1");
     expect(body.turns.length).toBe(3);
     expect(body.stats.calls).toBe(11);
@@ -54,16 +64,26 @@ describe("只读轨迹路由", () => {
     expect(detail.path).toBe(DETAIL_PATH);
     const ok = detail.answer(new Request(`http://localhost${DETAIL_PATH}?session=s1&seq=20`));
     expect(ok.status).toBe(200);
-    const body = (await ok.json()) as { arguments?: string; result?: string; tokens: { input: number } };
+    const body = (await ok.json()) as {
+      arguments?: string;
+      result?: string;
+      tokens: { input: number };
+    };
     expect(body.arguments).toContain("grep");
     expect(body.tokens.input).toBeGreaterThan(0);
-    expect(detail.answer(new Request(`http://localhost${DETAIL_PATH}?session=s1&seq=x`)).status).toBe(400);
-    expect(detail.answer(new Request(`http://localhost${DETAIL_PATH}?session=s1&seq=99999`)).status).toBe(404);
+    expect(
+      detail.answer(new Request(`http://localhost${DETAIL_PATH}?session=s1&seq=x`)).status,
+    ).toBe(400);
+    expect(
+      detail.answer(new Request(`http://localhost${DETAIL_PATH}?session=s1&seq=99999`)).status,
+    ).toBe(404);
   });
 
   it("turns 参数限制首屏轮数", async () => {
     const route = createRoutes(store(), 20)[0]!;
-    const body = (await route.answer(new Request(`http://localhost${LIST_PATH}?session=s1&turns=1`)).json()) as {
+    const body = (await route
+      .answer(new Request(`http://localhost${LIST_PATH}?session=s1&turns=1`))
+      .json()) as {
       turns: { turn: number }[];
       earlierTurns: number;
     };
@@ -81,20 +101,33 @@ describe("宿主服务访问", () => {
         throw new Error(`cannot get property "${name}" without inject`);
       },
     };
-    expect(hostFaces({
-      get: guarded.get,
-      get webServer(): unknown {
-        return guarded.config("webServer");
-      },
-    })).toEqual({ webServer: true, connection: false });
+    expect(
+      hostFaces({
+        get: guarded.get,
+        get webServer(): unknown {
+          return guarded.config("webServer");
+        },
+      }),
+    ).toEqual({ webServer: true, connection: false });
   });
 });
 
 describe("路由注册", () => {
   it("有 connection.fetch 时注册成宿主的精确 Fetch 路由", async () => {
-    const registered: { path: string; methods: readonly string[]; fetch(request: Request): Promise<Response> }[] = [];
+    const registered: {
+      path: string;
+      methods: readonly string[];
+      fetch(request: Request): Promise<Response>;
+    }[] = [];
     const dispose = installRoutes(
-      { connectionFetch: { register: (route) => { registered.push(route); return () => {}; } } },
+      {
+        connectionFetch: {
+          register: (route) => {
+            registered.push(route);
+            return () => {};
+          },
+        },
+      },
       store(),
       20,
     );
@@ -107,9 +140,17 @@ describe("路由注册", () => {
   });
 
   it("拒绝跨站 Origin 与非只读方法", async () => {
-    const registered: { path: string; handler: (req: unknown, res: unknown) => Promise<void> }[] = [];
+    const registered: { path: string; handler: (req: unknown, res: unknown) => Promise<void> }[] =
+      [];
     const result = installRoutes(
-      { webServer: { register: (route) => { registered.push(route as never); return () => {}; } } },
+      {
+        webServer: {
+          register: (route) => {
+            registered.push(route as never);
+            return () => {};
+          },
+        },
+      },
       store(),
       20,
     );
@@ -119,31 +160,63 @@ describe("路由注册", () => {
       new Promise((resolve) => {
         let status = 0;
         void registered[0]!.handler(req, {
-          writeHead: (code: number) => { status = code; },
+          writeHead: (code: number) => {
+            status = code;
+          },
           end: () => resolve(status),
         });
       });
     expect(await write({ method: "POST", url: `${LIST_PATH}?session=s1`, headers: {} })).toBe(405);
     const base = {};
     expect(
-      await write({ ...base, method: "GET", url: `${LIST_PATH}?session=s1`, headers: { host: "localhost:1", origin: "https://evil" } }),
+      await write({
+        ...base,
+        method: "GET",
+        url: `${LIST_PATH}?session=s1`,
+        headers: { host: "localhost:1", origin: "https://evil" },
+      }),
     ).toBe(403);
     // 非回环 Host（DNS rebinding）同样拒绝
-    expect(await write({ ...base, method: "GET", url: `${LIST_PATH}?session=s1`, headers: { host: "evil.example" } })).toBe(403);
-    expect(await write({ ...base, method: "GET", url: `${LIST_PATH}?session=s1`, headers: { host: "localhost:1" } })).toBe(200);
+    expect(
+      await write({
+        ...base,
+        method: "GET",
+        url: `${LIST_PATH}?session=s1`,
+        headers: { host: "evil.example" },
+      }),
+    ).toBe(403);
+    expect(
+      await write({
+        ...base,
+        method: "GET",
+        url: `${LIST_PATH}?session=s1`,
+        headers: { host: "localhost:1" },
+      }),
+    ).toBe(200);
     // 宿主有连接服务时以它的认证结论为准：未登录的浏览器请求不能拿到数据。
     const registeredAuth: unknown[] = [];
     installRoutes(
       {
-        webServer: { register: (route) => { registeredAuth.push(route); return () => {}; } },
+        webServer: {
+          register: (route) => {
+            registeredAuth.push(route);
+            return () => {};
+          },
+        },
         connection: { requestRejection: () => 401 },
       },
       store(),
       20,
     );
     const denied = await new Promise<number>((resolve) => {
-      void (registeredAuth[0] as { handler: (req: unknown, res: unknown) => Promise<void> }).handler(
-        { method: "GET", url: `/api/compact-cat/trajectory?session=s1`, headers: { host: "localhost:1" } },
+      void (
+        registeredAuth[0] as { handler: (req: unknown, res: unknown) => Promise<void> }
+      ).handler(
+        {
+          method: "GET",
+          url: `/api/compact-cat/trajectory?session=s1`,
+          headers: { host: "localhost:1" },
+        },
         { writeHead: (code: number) => resolve(code), end: () => {} },
       );
     });
@@ -158,11 +231,15 @@ describe("路由注册", () => {
   it("取数抛错时返回 500，并把原因写进诊断通道", async () => {
     const { setTraceSink } = await import("../../src/host/routes.js");
     const lines: string[] = [];
-    setTraceSink((message) => { lines.push(message); });
+    setTraceSink((message) => {
+      lines.push(message);
+    });
     try {
       const broken = {
         has: () => true,
-        snapshot: () => { throw new Error("projection blew up"); },
+        snapshot: () => {
+          throw new Error("projection blew up");
+        },
         detail: () => undefined,
       };
       const route = createRoutes(broken, 20)[0]!;

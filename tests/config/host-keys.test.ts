@@ -17,9 +17,7 @@ describe("配置边界：宿主未知键", () => {
     const configured = Object.fromEntries(HOST_KEYS.map((key) => [key, undefined as never]));
     configured.thresholdRatio = 0.6 as never;
     const target = hostConfig(configured);
-    expect(Object.keys(target)).toEqual(
-      HOST_KEYS.filter((key) => key === "thresholdRatio"),
-    );
+    expect(Object.keys(target)).toEqual(HOST_KEYS.filter((key) => key === "thresholdRatio"));
   });
 
   it("宿主键清单与引擎 schema 一致", async () => {

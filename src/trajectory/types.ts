@@ -115,9 +115,7 @@ export interface TrajectorySnapshot {
 }
 
 /** 策略判定。一期只用到 keep 与 defer。 */
-export type Decision =
-  | { action: "keep"; reason: string }
-  | { action: "defer"; reason: string };
+export type Decision = { action: "keep"; reason: string } | { action: "defer"; reason: string };
 
 export interface ItemDecision {
   policy: string;

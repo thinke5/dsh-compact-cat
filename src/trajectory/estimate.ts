@@ -17,5 +17,9 @@ export function estimateMessage(text: string): number {
 }
 
 export function estimateToolCall(name: string, args: string): number {
-  return Math.ceil(name.length / CHARS_PER_TOKEN) + Math.ceil(args.length / CHARS_PER_TOKEN) + BLOCK_OVERHEAD;
+  return (
+    Math.ceil(name.length / CHARS_PER_TOKEN) +
+    Math.ceil(args.length / CHARS_PER_TOKEN) +
+    BLOCK_OVERHEAD
+  );
 }

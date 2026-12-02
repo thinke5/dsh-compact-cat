@@ -29,10 +29,7 @@ export interface Mounted {
 }
 
 /** 按上面的规则创建一个服务；`create` 抛错时把错误交给调用方决定是否回退。 */
-export async function mountService(
-  ctx: any,
-  create: () => unknown,
-): Promise<Mounted> {
+export async function mountService(ctx: any, create: () => unknown): Promise<Mounted> {
   const current = currentCompaction(ctx);
   const decision = takeoverDecision(ctx, current);
   if (decision === "yield") return { skipped: "busy" };
