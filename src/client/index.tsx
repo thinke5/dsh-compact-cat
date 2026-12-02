@@ -1,6 +1,7 @@
 import type { ComponentType, ReactNode } from "react";
 import { TrajectoryPanel } from "./LauncherPanel.js";
-import { TabErrorBoundary, TrajectoryView } from "./TrajectoryView.js";
+import { TabErrorBoundary } from "./TrajectoryView.js";
+import { optionalService } from "./services.js";
 import { en, zh } from "./locales.js";
 
 export const NAMESPACE = "compact-cat";
@@ -88,6 +89,14 @@ export const name = PACKAGE_NAME;
 export const inject = ["slots", "locale"];
 
 export interface TabInfo {
+  /**
+   * slot 按会话作用域注入的会话 id（框架级 standard props）。
+   *
+   * 宿主把 tab 记录与会话分开存放（`store.bySession[sessionId].layout.tabs[tabId]`），
+   * `tab` 里**没有** sessionId，所以这里才是主来源；`tab.sessionId` 与
+   * `sideSessionId` 只作为其它宿主形态的回退。
+   */
+  sessionId?: string;
   sideSessionId?: string;
   tab?: {
     sessionId?: string;
@@ -98,7 +107,6 @@ export interface TabInfo {
 
 /** 未挂进宿主会话树时，宿主用独立的 props 注入口；两条路径都取了才认。 */
 type Injected = { useTabInfo?: () => TabInfo } & TabInfo;
-
 type Dictionary = Record<string, string>;
 
 /** 当前界面语言下的字典。 */
@@ -115,23 +123,39 @@ function description(): string {
   return activeDict()["tab.description"] ?? "";
 }
 
-/** 把宿主的会话信息送进组件：优先用 useTabInfo，其次用直接注入的 props。 */
+/**
+ * 把宿主的会话信息送进组件：优先用 `useTabInfo`，其次用直接注入的 props。
+ *
+ * 必须套 `TrajectoryPanel`：`.cc-root` 靠 `height:100%` + `flex:1` 撑开列表，
+ * 高度全靠父链，只有 `.cc-panel-host` 这一层会把宿主 pane 的高度传下来。
+ * 早期这里直接渲染 `TrajectoryView`，少这层的结果是面板打开后一片空白。
+ */
 function viewOf(props: Injected, root: ClientContext) {
   const info = props.useTabInfo !== undefined ? props.useTabInfo() : props;
-  const sessionId = info?.tab?.sessionId ?? info?.sideSessionId;
-  const actions = info?.tab?.actions;
-  const fallback = root.sidebarRight;
+  // 会话 id 只能从 slot 直接注入的 standard props（`props.sessionId`）上取：
+  // `useTabInfo()` 返回的是 tab 记录，而宿主把 tab 记录与会话分开存放
+  // （`store.bySession[sessionId].layout.tabs[tabId]`），里面没有 sessionId。
+  // 早先只读 `info.tab.sessionId`，永远是 undefined，面板静默走空态、一次取数都不发。
+  const sessionId =
+    props.sessionId ?? props.tab?.sessionId ?? info?.tab?.sessionId ?? info?.sideSessionId;
+  const actions = props.tab?.actions ?? info?.tab?.actions;
+  // `sidebarRight` 不在 inject 清单里，读访问器会抛
+  // `cannot get property "sidebarRight" without inject`，整个 tab 主体在 slot
+  // 里崩掉、正文一片空白，所以只能用 `ctx.get` 取。
+  const fallback = optionalService<SidebarRightFace>(root, "sidebarRight");
   const openTab =
     actions?.openTab === undefined
       ? fallback?.openTab === undefined
         ? undefined
         : (): void => fallback.openTab?.(HOST_TAB_KIND)
       : (): void => actions.openTab?.(HOST_TAB_KIND);
-  return <Shell sessionId={sessionId} openTab={openTab} visible={info?.tab?.visible ?? true} />;
-}
-
-function Shell({ sessionId, openTab, visible }: { sessionId: string | undefined; openTab?: () => void; visible: boolean }) {
-  return <TrajectoryView sessionId={sessionId} openTab={openTab} visible={visible} />;
+  return (
+    <TrajectoryPanel
+      sessionId={sessionId}
+      openTab={openTab}
+      visible={info?.tab?.visible ?? props.tab?.visible ?? true}
+    />
+  );
 }
 
 /** 等待某个可选服务就绪后再注册；没有 `ctx.inject` 时退化为立即尝试。 */

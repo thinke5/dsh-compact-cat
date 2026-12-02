@@ -36,7 +36,9 @@
 - 侧栏入口不要按“对方是否已存在”择一注册：better-sidebar 常比本插件晚出现，先到的一方看到“没有对方”就只注册一条，导航页反而整条消失。两条路径都注册是对的，但**必须用不同的 kind**：better-sidebar 会给每一个 descriptor 用 `kind: descriptor.id` 再注册一个原生 tab 类型，若与宿主侧的 kind 相同，第二个 `extension` 会被宿主注册表拒绝（`tab kind "…" is already registered (extension)`）。因此宿主侧用 `dsh-compact-cat::pane`、better 侧用 `dsh-compact-cat::better`，实现 id 才保持唯一。
 - 宿主按自己的 schema 校验整份插件配置：出现一个它不认识的键，**整行插件被判无效并静默禁用**（`enabled:false`、`fiberPhase:null`），宿主侧不激活、客户端半边不加载、侧栏入口整个消失，界面上只显示“未启用”，日志里没有错误。所以 `hostConfig` 必须按 `HOST_KEYS` 白名单收敛（清单与 `dsh-compaction-basic` 的 `Config` 对齐，由 `tests/config/host-keys.test.ts` 在真实依赖上守）。写错的键要在边界丢掉，绝不能透传给宿主。
 - 定位“侧栏不显示”先分清是哪一层：①行被禁用（`listPlugins` 里 `enabled:false`）→ 配置键问题；②行 active 但 `window.__DSH_BOOT__.entries` 没有该包 → 客户端扫描问题；③两者都在仍无入口 → 注册路径 kind 冲突。用 `pluginManager/listPlugins` 的 `enabled`/`fiberPhase` 与 `__DSH_BOOT__.entries` 对读，比看界面可靠。
-- 宿主只为 `static inject` 里声明过的服务挂访问器，`tokenMeter` 不在清单里：用 `ctx.tokenMeter` 会抛 `cannot get property "tokenMeter" without inject`，整条轨迹投影变 500。一律走 `optionalService` / `ctx.get`。
+- 宿主只为 `static inject` 里声明过的服务挂访问器，`tokenMeter` 不在清单里：用 `ctx.tokenMeter` 会抛 `cannot get property "tokenMeter" without inject`，整条轨迹投影变 500。一律走 `optionalService` / `ctx.get`。**客户端同理**：`ctx.sidebarRight` 也会抛，且异常发生在 slot 渲染里，宿主只记一条 `slot entry crashed in 'sidebar.right.pane.tab'`，界面上表现为“tab 打开了但正文一片空白”。
+- 侧栏 tab 的会话 id 必须从 slot 直接注入的 `props.sessionId`（会话作用域 standard props）取。`useTabInfo()` 返回的是 tab **记录**，而宿主把两者分开存放（`store.bySession[sessionId].layout.tabs[tabId]`），记录里没有 `sessionId`；只读 `tab.sessionId` / `sideSessionId` 永远是 undefined，面板静默走空态、一次取数请求都不发。排查时“面板有没有发 `/api/compact-cat/trajectory`”比看界面更有判别力。
+- 两条入口路径必须渲染同一个外壳 `TrajectoryPanel`（含 `.cc-panel-host`）：`.cc-root` 用 `height:100%` + `flex:1` 撑开列表，高度全靠父链，少这一层宿主 pane 的高度传不下来。
 - 读会话抛错时除了回 500，必须把原因写进诊断通道（`guarded` + `traceSink`）。只回 `{error:"internal"}` 会让现场只剩一个 500，根因（例如上面那条 inject 错误）永远看不到。
 - 审阅补丁：路由围栏要求回环 Host（防 DNS rebinding）、拒绝 `sec-fetch-site: cross-site`、同源 Origin，并保证读会话抛错时回 500 而不是挂起；错误边界类要显式在构造函数里赋 `state`，不依赖类字段初始化（插件按不同构建目标打包时它会丢）。
 - UI 证据不依赖宿主 GUI 的登录态：用 `lib/client.js` 的真实产物在本地页面里按 `__ModuleLoader__` 约定加载，取数走同一份 host 路由代码（`.tmp/plugin-harness.cjs`、`.tmp/serve-route.ts`，均不入库）。宿主注入的 `useTabInfo` 在浏览器里可以没有，组件必须能退回 `sideSessionId` 直接注入。
@@ -58,6 +60,6 @@
 | 项目     | 命令             | 结果                   |
 | -------- | ---------------- | ---------------------- |
 | 类型     | `pnpm typecheck` | 通过                   |
-| 静态检查 | `pnpm lint`      | 34 文件，0 警告 0 错误 |
-| 测试     | `pnpm test`      | 8 文件 38 项通过       |
+| 静态检查 | `pnpm lint`      | 38 文件，0 警告 0 错误 |
+| 测试     | `pnpm test`      | 11 文件 46 项通过      |
 | 构建     | `pnpm build`     | 宿主 + 客户端构建成功  |
