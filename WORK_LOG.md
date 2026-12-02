@@ -21,6 +21,8 @@
 - 右侧栏入口：`sidebarRightTabs.register` 只声明 tab 类型，导航页里那张入口卡片来自定义里的 `guide` 列表；缺 `guide` 时右侧栏不会出现任何入口（本 profile 的右侧栏由 dsh-better-sidebar 接管，它逐个把宿主 tab 类型的 guide 转成自己的卡片）。另外 `title` 是函数 `title(address)`，不是字符串。装了 dsh-better-sidebar 的 profile 再通过可选的 `ctx.betterSidebar.registerTab` 注册一个自己的 tab；宿主没有右侧栏时回退到 frame 级 `shell.overlay` 的悬浮按钮。
 - 入口不依赖侧栏实现：右侧栏入口卡片来自导航页（guide），而导航页本身可能被别的插件接管或隐藏，插件无法可靠探测“侧栏里到底有没有入口”。所以除了登记 guide 与 dsh-better-sidebar 的 tab，始终在 frame 级 `shell.overlay` 挂一个悬浮入口（跟随当前会话，靠 `uiSession.adapter.current` 快照）。
 - 悬浮入口要用 webServer 的只读路由，浏览器必须先有认证 cookie：入口地址带的 `token` 通过 `/connect?token=…&interactions=none` 换一次同源 cookie，失败只影响取数。
+- 入口按 dsh-context 的做法补齐（它在同一台机器上显示正常，是最好的对照）：注册表是服务，`ctx.inject(['sidebarRightTabs'], …)` 等它就绪再 `tabs.register`，而不是在 apply 里直接读 `ctx.sidebarRightTabs`；再注册 `main`（keyed）+ `sidebar.panellist`（list，同 id）给主栏和左侧栏面板列表各一个入口。guide 卡片的 key 是 `providerId::entryId`，与 profile 里 `guideOrder` 写的 `compact-cat::compact-cat` 一致。
+- 读取失败不再显示成“空会话”：面板保存失败原因（如 `trajectory 401`），并提示可能是浏览器缺少宿主登录 cookie（`/api/compact-cat/*` 在连接服务层按浏览器会话鉴权）。
 - 审阅补丁：路由围栏要求回环 Host（防 DNS rebinding）、拒绝 `sec-fetch-site: cross-site`、同源 Origin，并保证读会话抛错时回 500 而不是挂起；错误边界类要显式在构造函数里赋 `state`，不依赖类字段初始化（插件按不同构建目标打包时它会丢）。
 - UI 证据不依赖宿主 GUI 的登录态：用 `lib/client.js` 的真实产物在本地页面里按 `__ModuleLoader__` 约定加载，取数走同一份 host 路由代码（`.tmp/plugin-harness.cjs`、`.tmp/serve-route.ts`，均不入库）。宿主注入的 `useTabInfo` 在浏览器里可以没有，组件必须能退回 `sideSessionId` 直接注入。
 - 侧栏 tab 类型必须用 `sidebarRightTabs.register` 与 `sidebar.right.pane.tab` 两步注册，第二步的键是第一步的 `id`；会话 id 从 slot 注入的 `useTabInfo()`（或直接注入的 `sideSessionId`）取，不在组件里额外依赖宿主服务。

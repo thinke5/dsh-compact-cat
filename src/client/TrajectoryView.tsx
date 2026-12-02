@@ -376,7 +376,8 @@ function DetailDock({
 
 function useTrajectory(sessionId: string | undefined, loadTurns: number, visible: boolean) {
   const [snapshot, setSnapshot] = useState<TrajectorySnapshot | undefined>();
-  const [error, setError] = useState(false);
+  // 保存失败原因（状态码或网络错误），面板据此给出可读的诊断。
+  const [error, setError] = useState<string | undefined>();
   const [turns, setTurns] = useState(loadTurns);
   const reload = useRef(0);
   useEffect(() => setTurns(loadTurns), [loadTurns]);
@@ -394,9 +395,9 @@ function useTrajectory(sessionId: string | undefined, loadTurns: number, visible
         const next = await fetchSnapshot((input, init) => fetch(input, init), sessionId, turns, controller.signal);
         if (controller.signal.aborted) return;
         setSnapshot(next);
-        setError(false);
-      } catch {
-        if (!controller.signal.aborted) setError(true);
+        setError(undefined);
+      } catch (reason) {
+        if (!controller.signal.aborted) setError((reason as Error)?.message ?? "unknown");
       } finally {
         if (!controller.signal.aborted) timer = setTimeout(() => void tick(), 2000);
       }
@@ -408,6 +409,16 @@ function useTrajectory(sessionId: string | undefined, loadTurns: number, visible
     };
   }, [sessionId, turns, visible, reload.current]);
   return { snapshot, error, turns, setTurns, reload: () => (reload.current += 1) };
+}
+
+/** 一直拿不到数据时提示用户：通常是浏览器没拿到宿主的认证 cookie。 */
+function SlowNotice({ t }: { t: Translator }) {
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setSlow(true), 8000);
+    return () => clearTimeout(timer);
+  }, []);
+  return slow ? <div className="cc-note">{t("state.errorHint")}</div> : null;
 }
 
 /** 侧栏 tab 的根组件。 */
@@ -546,15 +557,19 @@ export function TrajectoryView({ sessionId, openTab, visible = true }: ViewProps
       {snapshot !== undefined ? <Stats snapshot={snapshot} t={t} /> : null}
       <div className="cc-tool">
         <div className="cc-list" role="table" aria-label={t("header.title")}>
-          {error && snapshot === undefined ? (
+          {error !== undefined && snapshot === undefined ? (
             <div className="cc-empty">
-              <div className="cc-error">{t("state.error")}</div>
+              <div className="cc-error">{`${t("state.error")} · ${error}`}</div>
+              <div className="cc-note">{t("state.errorHint")}</div>
               <button type="button" className="cc-btn" onClick={reload}>
                 {t("state.retry")}
               </button>
             </div>
           ) : snapshot === undefined ? (
-            <div className="cc-empty">{t("state.loading")}</div>
+            <div className="cc-empty">
+              <div>{t("state.loading")}</div>
+              <SlowNotice t={t} />
+            </div>
           ) : loaded.length === 0 ? (
             <div className="cc-empty">
               <b>{t("empty.title")}</b>

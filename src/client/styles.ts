@@ -1,5 +1,6 @@
 /** 全部样式都用宿主可继承的 CSS 变量；插件不引入自己的主题体系。 */
 export const styles = `
+.cc-panel-host{height:100%;min-height:0;padding:8px;box-sizing:border-box;}
 .cc-root{--dsw-alias-label-primary:#1b1b1a;--dsw-alias-label-secondary:#6f6d68;--dsw-alias-border-neutral:#e4e1db;--dsw-alias-border-subtle:#efece6;--dsw-alias-bg-layer-1:#fff;--dsw-alias-bg-layer-2:#f3f1ec;--dsw-alias-bg-layer-3:#e3f3ec;--dsw-alias-accent-primary:#0f7a5a;--cc-color-user:#0f7a5a;--cc-color-inject:#a4620b;--cc-color-assistant:#5c5a55;--cc-color-call:#3b5bdb;--cc-color-sub:#9a6bea;display:flex;flex-direction:column;gap:8px;height:100%;min-height:0;font-size:12px;color:var(--dsw-alias-label-primary);}
 .cc-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:0 2px;}
 .cc-title{font-weight:600;font-size:13px;margin-right:auto;}

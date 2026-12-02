@@ -20,7 +20,7 @@ export interface CurrentSession {
   subscribe(listener: () => void): () => void;
 }
 
-function useCurrentSessionId(current: CurrentSession | undefined): string | undefined {
+export function useCurrentSessionId(current: CurrentSession | undefined): string | undefined {
   const subscribe = (listener: () => void): (() => void) => (current === undefined ? () => {} : current.subscribe(listener));
   const read = (): string | undefined => {
     const key = current?.getSnapshot().key;
