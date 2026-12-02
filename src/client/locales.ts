@@ -1,6 +1,7 @@
 /** 侧栏文案：宿主 locale 服务要求同时提供 zh 与 en。 */
 export const zh = {
   "tab.title": "压缩轨迹",
+  "tab.description": "按轮次查看进入模型上下文的工具结果与注入，以及各自的 token 占用",
   "header.title": "压缩轨迹",
   "header.legend": "上下文占用树",
   "header.mode": "树形",
@@ -76,6 +77,7 @@ export const zh = {
 
 export const en = {
   "tab.title": "Compaction trace",
+  "tab.description": "Per-turn view of what entered the model context, with token cost",
   "header.title": "Compaction trace",
   "header.legend": "Context occupancy tree",
   "header.mode": "Tree",

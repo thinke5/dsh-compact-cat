@@ -1,4 +1,5 @@
-import type { ComponentType } from "react";
+import type { ComponentType, ReactNode } from "react";
+import { TrajectoryLauncher, type CurrentSession } from "./TrajectoryLauncher.js";
 import { TabErrorBoundary, TrajectoryView } from "./TrajectoryView.js";
 import { en, zh } from "./locales.js";
 
@@ -15,28 +16,58 @@ export interface Disposable {
   dispose?(): void;
 }
 
+/** 宿主右侧栏的导航面（`ctx.sidebarRight`）。 */
+export interface SidebarRightFace {
+  openTab?(kind: string): void;
+}
+
+/** dsh-better-sidebar 的注册面（`ctx.betterSidebar`）；只在装了它的 profile 里存在。 */
+export interface BetterSidebarFace {
+  registerTab(descriptor: BetterSidebarTab): () => void;
+}
+
+interface BetterSidebarTab {
+  id: string;
+  title: string;
+  description?: string;
+  order?: number;
+  single?: boolean;
+  component: (props: {
+    scope: { sessionId: string };
+    tab: unknown;
+    visible?: boolean;
+  }) => ReactNode;
+}
+
 export interface ClientContext {
   locale: {
     register(namespace: string, dicts: Record<string, Record<string, string>>): Disposable;
   };
   slots: {
     inject(name: string, register: () => Disposable): Disposable;
-    register(options: { name: string; key: string; locale?: string }, component: ComponentType<any>): Disposable;
+    /** keyed slot 用 `key`，list slot 用 `id`。 */
+    register(
+      options: { name: string; key?: string; id?: string; locale?: string },
+      component: ComponentType<any>,
+    ): Disposable;
   };
   sidebarRightTabs?: {
     register(definition: {
       id: string;
       kind: string;
-      title: string;
+      title: (address: string) => string;
       priority?: "extension" | "builtin" | "fallback";
+      guide?: readonly { id: string; order: number; title: () => string; description?: () => string }[];
     }): Disposable;
   };
+  sidebarRight?: SidebarRightFace;
+  betterSidebar?: BetterSidebarFace;
+  uiSession?: { adapter?: { current?: CurrentSession } };
   effect(callback: () => void | Disposable, label?: string): unknown;
 }
 
 export const name = PACKAGE_NAME;
-/** 右侧栏的 tab 注册表与 locale 是必需能力；缺少时不注册，避免拖垮整个客户端树。 */
-export const inject = ["slots", "locale"];
+export const inject = ["slots", "locale", "uiSession"];
 
 export interface TabInfo {
   sideSessionId?: string;
@@ -50,14 +81,24 @@ export interface TabInfo {
 /** 未挂进宿主会话树时，宿主用独立的 props 注入口；两条路径都取了才认。 */
 type Injected = { useTabInfo?: () => TabInfo } & TabInfo;
 
-/** tab 标题跟随界面语言（宿主 locale 未就给中文名）。 */
-function tabTitle(): string {
+type Dictionary = Record<string, string>;
+
+/** 当前界面语言下的字典。 */
+function activeDict(): Dictionary {
   const lang = typeof document === "undefined" ? "zh" : document.documentElement.lang;
-  return lang.toLowerCase().startsWith("zh") ? zh["tab.title"] : en["tab.title"];
+  return lang.toLowerCase().startsWith("zh") ? zh : en;
+}
+
+function title(): string {
+  return activeDict()["tab.title"] ?? TAB_KIND;
+}
+
+function description(): string {
+  return activeDict()["tab.description"] ?? "";
 }
 
 /** 把宿主的会话信息送进组件：优先用 useTabInfo，其次用直接注入的 props。 */
-function viewOf(props: Injected, root: { sidebarRight?: { openTab?(kind: string): void } }) {
+function viewOf(props: Injected, root: ClientContext) {
   const info = props.useTabInfo !== undefined ? props.useTabInfo() : props;
   const sessionId = info?.tab?.sessionId ?? info?.sideSessionId;
   const actions = info?.tab?.actions;
@@ -75,23 +116,67 @@ function Shell({ sessionId, openTab, visible }: { sessionId: string | undefined;
   return <TrajectoryView sessionId={sessionId} openTab={openTab} visible={visible} />;
 }
 
+/** 登记 tab 类型。`guide` 是右侧栏导航页里那张入口卡片，缺了它新栏里就没有入口。 */
+function registerTabType(ctx: ClientContext): void {
+  const tabs = ctx.sidebarRightTabs;
+  if (tabs === undefined) return;
+  const dispose = tabs.register({
+    id: TAB_ID,
+    kind: TAB_KIND,
+    title: () => title(),
+    priority: "extension",
+    guide: [{ id: TAB_KIND, order: 60, title, description }],
+  });
+  ctx.effect(() => dispose, "compact-cat: tab type");
+}
+
+/** 装了 dsh-better-sidebar 时，在它的 tab 体系里也注册一个入口。 */
+function registerBetterSidebar(ctx: ClientContext): void {
+  const better = ctx.betterSidebar;
+  if (better === undefined) return;
+  const dispose = better.registerTab({
+    id: TAB_KIND,
+    title: title(),
+    description: description(),
+    order: 60,
+    single: true,
+    component: (props) => (
+      <TabErrorBoundary>
+        <TrajectoryView sessionId={props.scope?.sessionId} visible={props.visible ?? true} />
+      </TabErrorBoundary>
+    ),
+  });
+  ctx.effect(() => dispose, "compact-cat: better-sidebar tab");
+}
+
+/**
+ * 右侧栏不可用时的兜底入口：挂在 frame 级的 `shell.overlay` 里，右下角一个悬浮按钮。
+ * 右侧栏可用时（宿主原生栏或 dsh-better-sidebar）不挂。
+ */
+function installLauncher(ctx: ClientContext): void {
+  if (ctx.sidebarRightTabs !== undefined || ctx.betterSidebar !== undefined) return;
+  const current = ctx.uiSession?.adapter?.current;
+  const dispose = ctx.slots.inject("shell.overlay", () =>
+    ctx.slots.register(
+      { name: "shell.overlay", key: "compact-cat-launcher", locale: NAMESPACE },
+      () => <TrajectoryLauncher current={current} />,
+    ),
+  );
+  ctx.effect(() => dispose, "compact-cat: launcher");
+}
+
 export function apply(ctx: ClientContext): void {
-  const root = ctx as ClientContext & { sidebarRight?: { openTab?(kind: string): void } };
   ctx.effect(() => ctx.locale.register(NAMESPACE, { zh, en }), "compact-cat: dictionaries");
-  ctx.effect(() => {
-    const tabs = ctx.sidebarRightTabs;
-    if (tabs === undefined) return () => {};
-    return tabs.register({ id: TAB_ID, kind: TAB_KIND, title: tabTitle(), priority: "extension" });
-  }, "compact-cat: tab type");
+  registerTabType(ctx);
+  registerBetterSidebar(ctx);
+  installLauncher(ctx);
   ctx.effect(
     () =>
       ctx.slots.inject("sidebar.right.pane.tab", () =>
         ctx.slots.register(
           { name: "sidebar.right.pane.tab", key: TAB_ID, locale: NAMESPACE },
           (props: Injected) => (
-            <TabErrorBoundary>
-              {viewOf(props, root)}
-            </TabErrorBoundary>
+            <TabErrorBoundary>{viewOf(props, ctx)}</TabErrorBoundary>
           ),
         ),
       ),
