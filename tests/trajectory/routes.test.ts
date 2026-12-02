@@ -154,4 +154,24 @@ describe("路由注册", () => {
     const host: RouteHost = {};
     expect(typeof installRoutes(host, store(), 20)).toBe("function");
   });
+
+  it("取数抛错时返回 500，并把原因写进诊断通道", async () => {
+    const { setTraceSink } = await import("../../src/host/routes.js");
+    const lines: string[] = [];
+    setTraceSink((message) => { lines.push(message); });
+    try {
+      const broken = {
+        has: () => true,
+        snapshot: () => { throw new Error("projection blew up"); },
+        detail: () => undefined,
+      };
+      const route = createRoutes(broken, 20)[0]!;
+      const response = route.answer(new Request(`http://localhost${LIST_PATH}?session=s1`));
+      expect(response.status).toBe(500);
+      // 只回 internal 而不留线索，会让现场只能看到“500”两个词。
+      expect(lines.join("\n")).toContain("projection blew up");
+    } finally {
+      setTraceSink(() => {});
+    }
+  });
 });

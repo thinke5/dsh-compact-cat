@@ -1,4 +1,5 @@
 import { PLUGIN_DEFAULTS, PLUGIN_KEYS } from "./defaults.js";
+import { HOST_KEYS } from "./host-keys.js";
 import type { ConfigSource, PluginConfig } from "./types.js";
 
 /** 宿主配置可能是 schemastery 的值对象，读取时统一取值。 */
@@ -10,11 +11,16 @@ export function plain(value: unknown): unknown {
   return value;
 }
 
-/** 把插件键从宿主配置里剥离，其余字段原样交给宿主压缩引擎。 */
+/**
+ * 把插件键从宿主配置里剥离，其余宿主认识的字段原样交给压缩引擎。
+ *
+ * 只放行 `HOST_KEYS`：宿主会因为一个未知键把整行插件判为无效并禁用，
+ * 那份静默失效比“少一个配置项”严重得多。
+ */
 export function hostConfig(config: ConfigSource = {}): ConfigSource {
   const next: ConfigSource = {};
   for (const [key, value] of Object.entries(config ?? {})) {
-    if (PLUGIN_KEYS.has(key)) continue;
+    if (PLUGIN_KEYS.has(key) || !HOST_KEYS.includes(key)) continue;
     const current = plain(value);
     if (current != null) next[key] = current;
   }

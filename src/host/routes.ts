@@ -115,6 +115,21 @@ function recentTurnsOf(request: Request, fallback: number): number {
   return Math.min(parsed, 500);
 }
 
+/**
+ * 取数抛错时改回 500，并把原因记进诊断通道。
+ *
+ * 只回 `{ error: "internal" }` 会让现场只看到一个 500，投影层为什么失败、
+ * 是哪个事件形状不认识，全都无从下手；诊断日志本来就是为了这个建的。
+ */
+function guarded<T>(label: string, read: () => T): T | undefined {
+  try {
+    return read();
+  } catch (error) {
+    traceSink?.(`${label} 失败：${error instanceof Error ? error.message : String(error)}`);
+    return undefined;
+  }
+}
+
 export function createRoutes(store: Store, recentTurns: number): { path: string; answer(request: Request): Response }[] {
   return [
     {
@@ -122,8 +137,10 @@ export function createRoutes(store: Store, recentTurns: number): { path: string;
       answer(request) {
         const sessionId = sessionOf(request);
         if (sessionId === undefined) return json(400, { error: "missing session" });
-        const snapshot = store.snapshot(sessionId, recentTurnsOf(request, recentTurns));
-        if (snapshot === undefined) return json(404, { error: "session not found" });
+        const turns = recentTurnsOf(request, recentTurns);
+        if (!store.has(sessionId)) return json(404, { error: "session not found" });
+        const snapshot = guarded(`轨迹投影 session=${sessionId} turns=${turns}`, () => store.snapshot(sessionId, turns));
+        if (snapshot === undefined) return json(500, { error: "internal" });
         return json(200, snapshot);
       },
     },
@@ -196,6 +213,22 @@ export let traceSink: ((message: string) => void) | undefined;
 
 export function setTraceSink(sink: (message: string) => void): void {
   traceSink = sink;
+}
+
+/**
+ * 从 webServer 的路由表回查一条路径：宿主把表放在私有字段里，这里只读探测。
+ * 返回 `hit`/`miss`/`unreadable`，用于确认注册是否落在真正分发请求的那个实例上。
+ */
+export function probeRoute(server: any, path: string): string {
+  try {
+    const exact = server?.exact;
+    if (exact instanceof Map) return exact.has(path) ? "hit" : "miss";
+    const prefix = server?.prefixes;
+    if (prefix instanceof Map) return prefix.has(path) ? "hit(prefix)" : "miss";
+  } catch {
+    // 落到下面返回不可读。
+  }
+  return "unreadable";
 }
 
 export function installRoutes(

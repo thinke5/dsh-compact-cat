@@ -7,8 +7,17 @@ export const NAMESPACE = "compact-cat";
 export const PACKAGE_NAME = "dsh-compact-cat";
 /** tab 类型的实现身份，同时也是 `sidebar.right.pane.tab` 里内容注册的键。 */
 export const TAB_ID = PACKAGE_NAME;
-/** 打开该页的 kind；导航到它即打开本插件页。 */
-export const TAB_KIND = "compact-cat";
+/**
+ * 宿主侧栏入口的 kind（`sidebarRightTabs.register`）。
+ *
+ * 两条入口路径各自占一个 kind：宿主的 tab 注册表不允许同一个 kind 上有两个
+ * `extension`，而 dsh-better-sidebar 会给每个 descriptor 用
+ * `kind: descriptor.id` 再注册一个原生 tab，与我们自己的 kind 撞车后会抛
+ * `tab kind "…" is already registered`。实现 id 仍然唯一，只有 kind 分开。
+ */
+export const HOST_TAB_KIND = "dsh-compact-cat::pane";
+/** dsh-better-sidebar 入口的 kind；与宿主那条刻意不同，理由是上面那条。 */
+export const BETTER_TAB_KIND = "dsh-compact-cat::better";
 
 /** 宿主生命周期句柄：可调用，也可调用 dispose()。 */
 export interface Disposable {
@@ -99,7 +108,7 @@ function activeDict(): Dictionary {
 }
 
 function title(): string {
-  return activeDict()["tab.title"] ?? TAB_KIND;
+  return activeDict()["tab.title"] ?? PACKAGE_NAME;
 }
 
 function description(): string {
@@ -116,8 +125,8 @@ function viewOf(props: Injected, root: ClientContext) {
     actions?.openTab === undefined
       ? fallback?.openTab === undefined
         ? undefined
-        : (): void => fallback.openTab?.(TAB_KIND)
-      : (): void => actions.openTab?.(TAB_KIND);
+        : (): void => fallback.openTab?.(HOST_TAB_KIND)
+      : (): void => actions.openTab?.(HOST_TAB_KIND);
   return <Shell sessionId={sessionId} openTab={openTab} visible={info?.tab?.visible ?? true} />;
 }
 
@@ -153,10 +162,10 @@ function registerTabType(ctx: ClientContext): void {
       if (tabs === undefined || typeof tabs.register !== "function") return;
       return tabs.register({
         id: TAB_ID,
-        kind: TAB_KIND,
+        kind: HOST_TAB_KIND,
         title: () => title(),
         priority: "extension",
-        guide: [{ id: TAB_KIND, order: 60, title, description }],
+        guide: [{ id: TAB_ID, order: 60, title, description }],
       });
     },
     "compact-cat: tab type",
@@ -167,8 +176,11 @@ function registerTabType(ctx: ClientContext): void {
  * 装了 dsh-better-sidebar 时，再在它的 tab 体系里注册一份。
  * 两条入口路径都注册：哪条先就绪不确定（better-sidebar 常比本插件晚出现），
  * 只按“对方是否已就绪”择一，会让入口在时序变化时整条消失。
- * 两条不会撞车：better-sidebar 只把自己 `dsh-better-sidebar:<id>::<id>` 形状的卡片
- * 当成它的 descriptor，我们的 `dsh-compact-cat::compact-cat` 不会被它认领。
+ *
+ * 两条路径必须用**不同**的 kind：better-sidebar 会给每个 descriptor 用
+ * `kind: descriptor.id` 再注册一个原生 tab 类型，如果它和我们宿主侧的 kind
+ * 相同，第二个 `extension` 会被宿主注册表拒绝（`tab kind "…" is already
+ * registered`）。descriptor 的 id 换成 better 专用值，它认领的 kind 也就跟着分开。
  */
 function registerBetterSidebar(ctx: ClientContext): void {
   withService(
@@ -178,7 +190,7 @@ function registerBetterSidebar(ctx: ClientContext): void {
       const better = (scoped as ClientContext & { betterSidebar?: BetterSidebarFace }).betterSidebar;
       if (better === undefined || typeof better.registerTab !== "function") return;
       return better.registerTab({
-        id: TAB_KIND,
+        id: BETTER_TAB_KIND,
         title: title(),
         description: description(),
         order: 60,

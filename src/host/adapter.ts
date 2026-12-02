@@ -74,8 +74,14 @@ export function optionalService(ctx: any, name: string): any {
   }
 }
 
-/** 宿主上下文上读取 tokenMeter 的键。 */
+/**
+ * 宿主上下文上读取 tokenMeter。
+ *
+ * 必须走 `ctx.get`：宿主只为 `static inject` 里声明过的服务挂访问器，
+ * `tokenMeter` 不在注入清单里，`ctx.tokenMeter` 会抛
+ * `cannot get property "tokenMeter" without inject`，把整条轨迹投影打成 500。
+ */
 export function tokenMeterOf(ctx: any): TokenMeterLike | undefined {
-  const meter = ctx?.tokenMeter;
+  const meter = optionalService(ctx, "tokenMeter");
   return meter && typeof meter.measure === "function" ? (meter as TokenMeterLike) : undefined;
 }
