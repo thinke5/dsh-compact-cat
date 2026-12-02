@@ -18,6 +18,32 @@ export type TokenMeterLike = {
   measure(session: Session): { nodes: readonly { seq: number; tokens: number }[] };
 };
 
+/**
+ * 读取当前作用域里的压缩服务（`ctx.compaction`）。
+ * 用于热重载时清掉上一次加载残留的实例：同一 Loader 条目重载会复用同一个
+ * Cordis 上下文，旧实例没有卸载前，直接构造新服务会报
+ * `service "compaction" has been registered at <...>`。
+ */
+export function currentCompaction(ctx: any): any {
+  return ctx?.get?.("compaction") ?? ctx?.compaction;
+}
+
+/** 卸载一个由插件自己创建的压缩服务实例：调 dispose，并清掉它注册的 Cordis 提供。 */
+export async function disposeCompaction(instance: any): Promise<void> {
+  if (!instance) return;
+  try {
+    await instance.dispose?.();
+  } catch {
+    // 卸载失败已记录在上下文日志里，这里不再放大。
+  }
+  try {
+    // 状态值 2 是 Cordis 的 ACTIVE；其余状态说明实例已经卸载过。
+    if (instance.ctx?.fiber?.state === 2) await instance.ctx.fiber.dispose();
+  } catch {
+    // 同上：卸载失败不应阻止重新加载。
+  }
+}
+
 /** 宿主上下文上读取 tokenMeter 的键。 */
 export function tokenMeterOf(ctx: any): TokenMeterLike | undefined {
   const meter = ctx?.tokenMeter;
