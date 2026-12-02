@@ -150,12 +150,14 @@ function registerBetterSidebar(ctx: ClientContext): void {
 }
 
 /**
- * 右侧栏不可用时的兜底入口：挂在 frame 级的 `shell.overlay` 里，右下角一个悬浮按钮。
- * 右侧栏可用时（宿主原生栏或 dsh-better-sidebar）不挂。
+ * 悬浮入口：挂在 frame 级的 `shell.overlay` 里，右下角一个按钮。
+ * 右侧栏里有没有入口取决于装了哪个侧栏实现，没法可靠探测，所以这里始终提供，
+ * 保证“总有地方能打开压缩轨迹”。
  */
 function installLauncher(ctx: ClientContext): void {
-  if (ctx.sidebarRightTabs !== undefined || ctx.betterSidebar !== undefined) return;
   const current = ctx.uiSession?.adapter?.current;
+  // 走 webServer 的只读路由需要浏览器会话认证；从入口地址的 token 换一次 cookie。
+  void ensureBrowserSession();
   const dispose = ctx.slots.inject("shell.overlay", () =>
     ctx.slots.register(
       { name: "shell.overlay", key: "compact-cat-launcher", locale: NAMESPACE },
@@ -163,6 +165,26 @@ function installLauncher(ctx: ClientContext): void {
     ),
   );
   ctx.effect(() => dispose, "compact-cat: launcher");
+}
+
+/**
+ * 把入口地址里的 `token` 换成浏览器的认证 cookie（宿主 `/connect` 的约定）。
+ * 入口地址被清理掉或已经换过时什么都不做。
+ */
+async function ensureBrowserSession(): Promise<void> {
+  if (typeof location === "undefined") return;
+  const url = new URL(location.href);
+  const token = url.searchParams.get("token");
+  if (token === null || token.length === 0) return;
+  try {
+    await fetch(`/connect?token=${encodeURIComponent(token)}&interactions=none`, {
+      credentials: "same-origin",
+      redirect: "manual",
+      cache: "no-store",
+    });
+  } catch {
+    // 换 cookie 失败只影响轨迹取数，不影响插件其余部分。
+  }
 }
 
 export function apply(ctx: ClientContext): void {
