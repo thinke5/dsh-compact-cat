@@ -33,7 +33,11 @@
 - 加载器把本条目当**对象插件**交给 cordis：只读 `apply`，类上的 `install()` 生命周期不会被调度（`isConstructor` 契约只适用于函数/类形态）。入口必须有静态 `apply`，在里面建实例并 `install()`。判断依据是 cordis `Registry.resolve` + `Fiber._runner.execute` 读的是 `runtime.callback`，而加载器给的是 `unwrapExports(module)` 后的类对象。
 - cordis 的 `ctx.inject(services, cb)` 回调里**不能再注册 effect**（报 “Invalid effect”），也不能在回调里再 `inject`；要做的事在回调里直接做，清理靠返回值。
 - `compaction` / `webServer` / `connection` 都不能用访问器读：凡不在 `static inject` 里的服务，`ctx.xxx` 访问器会抛 “cannot get property … without inject”，一律用 `ctx.get()`。需要等就绪的服务在 `inject` 里一次列齐。
-- 侧栏入口不要按“对方是否已存在”择一注册：better-sidebar 常比本插件晚出现，先到的一方看到“没有对方”就只注册一条，导航页反而整条消失。两条路径都注册是安全的——better-sidebar 只认领 `dsh-better-sidebar:<id>::<id>` 形状的 guide 卡片，本插件的 `dsh-compact-cat::compact-cat` 不在其中。
+- 侧栏入口不要按“对方是否已存在”择一注册：better-sidebar 常比本插件晚出现，先到的一方看到“没有对方”就只注册一条，导航页反而整条消失。两条路径都注册是对的，但**必须用不同的 kind**：better-sidebar 会给每一个 descriptor 用 `kind: descriptor.id` 再注册一个原生 tab 类型，若与宿主侧的 kind 相同，第二个 `extension` 会被宿主注册表拒绝（`tab kind "…" is already registered (extension)`）。因此宿主侧用 `dsh-compact-cat::pane`、better 侧用 `dsh-compact-cat::better`，实现 id 才保持唯一。
+- 宿主按自己的 schema 校验整份插件配置：出现一个它不认识的键，**整行插件被判无效并静默禁用**（`enabled:false`、`fiberPhase:null`），宿主侧不激活、客户端半边不加载、侧栏入口整个消失，界面上只显示“未启用”，日志里没有错误。所以 `hostConfig` 必须按 `HOST_KEYS` 白名单收敛（清单与 `dsh-compaction-basic` 的 `Config` 对齐，由 `tests/config/host-keys.test.ts` 在真实依赖上守）。写错的键要在边界丢掉，绝不能透传给宿主。
+- 定位“侧栏不显示”先分清是哪一层：①行被禁用（`listPlugins` 里 `enabled:false`）→ 配置键问题；②行 active 但 `window.__DSH_BOOT__.entries` 没有该包 → 客户端扫描问题；③两者都在仍无入口 → 注册路径 kind 冲突。用 `pluginManager/listPlugins` 的 `enabled`/`fiberPhase` 与 `__DSH_BOOT__.entries` 对读，比看界面可靠。
+- 宿主只为 `static inject` 里声明过的服务挂访问器，`tokenMeter` 不在清单里：用 `ctx.tokenMeter` 会抛 `cannot get property "tokenMeter" without inject`，整条轨迹投影变 500。一律走 `optionalService` / `ctx.get`。
+- 读会话抛错时除了回 500，必须把原因写进诊断通道（`guarded` + `traceSink`）。只回 `{error:"internal"}` 会让现场只剩一个 500，根因（例如上面那条 inject 错误）永远看不到。
 - 审阅补丁：路由围栏要求回环 Host（防 DNS rebinding）、拒绝 `sec-fetch-site: cross-site`、同源 Origin，并保证读会话抛错时回 500 而不是挂起；错误边界类要显式在构造函数里赋 `state`，不依赖类字段初始化（插件按不同构建目标打包时它会丢）。
 - UI 证据不依赖宿主 GUI 的登录态：用 `lib/client.js` 的真实产物在本地页面里按 `__ModuleLoader__` 约定加载，取数走同一份 host 路由代码（`.tmp/plugin-harness.cjs`、`.tmp/serve-route.ts`，均不入库）。宿主注入的 `useTabInfo` 在浏览器里可以没有，组件必须能退回 `sideSessionId` 直接注入。
 - 侧栏 tab 类型必须用 `sidebarRightTabs.register` 与 `sidebar.right.pane.tab` 两步注册，第二步的键是第一步的 `id`；会话 id 从 slot 注入的 `useTabInfo()`（或直接注入的 `sideSessionId`）取，不在组件里额外依赖宿主服务。
@@ -44,14 +48,16 @@
 - 日常验证走 npm scripts（`pnpm test` / `pnpm lint` / `pnpm build` / `pnpm check`），不要把 `vp` / `vpr` / `./node_modules/.bin/*` 当成日常入口写进文档或汇报。
 - 非 TTY 下 `pnpm check` / `pnpm exec` / `pnpm test <file>` 会触发 pnpm 的依赖状态自检，报 `ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY`（lockfile 与 node_modules 失步）。这是唯一的退化场景：此时逐项执行 `./node_modules/.bin/{vp,tsc,tsx}`，并在结论里说明原因。
 - `.npmrc` 把 store 与 cache 指向仓库内的 `.cache/`，删掉后下一次 `pnpm install` 会重建。
+- 起隔离验证实例：`DSH_HOME=<repo>/.tmp/verify-home dsh --profile verify --no-open`。`--profile` 是**全局前置参数**，写成 `dsh web --profile verify` 会被当成重复选择 profile 而失败，`DSH_PROFILE` 环境变量则不生效（会静默新建一个空的 `profiles/web` 并启动，看起来像“插件没装上”）。判断是否用对了 profile：看端口是否等于 `profiles/verify/cordis.patch.yml` 里配的端口。
+- 浏览器端验证要带 token：`http://127.0.0.1:<port>/?token=<启动打印的 token>` 才会换到会话 cookie；不带 token 一律 401，桌面端那份 cookie 在内存里、不落盘，无法从磁盘取用。
 
 ## 门禁
 
-最近一次实测（2026-11-25）：
+最近一次实测（2026-12-02，非 TTY 退化为 `./node_modules/.bin/{tsc,vp}`）：
 
 | 项目     | 命令             | 结果                   |
 | -------- | ---------------- | ---------------------- |
 | 类型     | `pnpm typecheck` | 通过                   |
-| 静态检查 | `pnpm lint`      | 28 文件，0 警告 0 错误 |
-| 测试     | `pnpm test`      | 5 文件 27 项通过       |
+| 静态检查 | `pnpm lint`      | 34 文件，0 警告 0 错误 |
+| 测试     | `pnpm test`      | 8 文件 38 项通过       |
 | 构建     | `pnpm build`     | 宿主 + 客户端构建成功  |
