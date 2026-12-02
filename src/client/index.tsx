@@ -1,5 +1,4 @@
 import type { ComponentType, ReactNode } from "react";
-import { TrajectoryLauncher, useCurrentSessionId, type CurrentSession } from "./TrajectoryLauncher.js";
 import { TrajectoryPanel } from "./LauncherPanel.js";
 import { TabErrorBoundary, TrajectoryView } from "./TrajectoryView.js";
 import { en, zh } from "./locales.js";
@@ -10,8 +9,6 @@ export const PACKAGE_NAME = "dsh-compact-cat";
 export const TAB_ID = PACKAGE_NAME;
 /** 打开该页的 kind；导航到它即打开本插件页。 */
 export const TAB_KIND = "compact-cat";
-/** 主栏面板的键：`main` 与 `sidebar.panellist` 用同一个 id 配对。 */
-export const MAIN_PANEL_ID = "compact-cat";
 
 /** 宿主生命周期句柄：可调用，也可调用 dispose()。 */
 export interface Disposable {
@@ -72,14 +69,14 @@ export interface ClientContext {
   };
   sidebarRight?: SidebarRightFace;
   betterSidebar?: BetterSidebarFace;
-  uiSession?: { adapter?: { current?: CurrentSession } };
   /** 等待某个可选服务出现后再执行注册（服务可能比本插件晚提供）。 */
   inject?(services: string[], callback: (scoped: ClientContext) => void | Disposable): Disposable;
   effect(callback: () => void | Disposable, label?: string): unknown;
 }
 
 export const name = PACKAGE_NAME;
-export const inject = ["slots", "locale", "uiSession"];
+/** 右侧栏与右侧栏 tab 注册表是必需能力；更早出现的会话服务不再需要。 */
+export const inject = ["slots", "locale"];
 
 export interface TabInfo {
   sideSessionId?: string;
@@ -152,6 +149,8 @@ function registerTabType(ctx: ClientContext): void {
     ctx,
     ["sidebarRightTabs"],
     (scoped) => {
+      // better-sidebar 会从 guide 里认出这张卡片并自己再注册一次同 kind，见上方说明。
+      if (hasBetterSidebar(scoped)) return;
       const tabs = (scoped as ClientContext & { sidebarRightTabs?: ClientContext["sidebarRightTabs"] }).sidebarRightTabs;
       if (tabs === undefined || typeof tabs.register !== "function") return;
       return tabs.register({
@@ -166,7 +165,19 @@ function registerTabType(ctx: ClientContext): void {
   );
 }
 
-/** 装了 dsh-better-sidebar 时，在它的 tab 体系里也注册一个入口。 */
+/**
+ * 右侧栏 tab 类型只能有一个持有者：dsh-better-sidebar 会把 guide 里
+ * `providerId = dsh-better-sidebar:<x>`、`entryId = <x>` 的卡片当成自己的 descriptor，
+ * 再用 kind `<x>` 注册一次原生 tab。我们再注册宿主的 tab 类型，宿主就会报
+ * “tab kind 已注册”。所以有 better-sidebar 时只走它的 registerTab。
+ */
+/** 当前上下文里有没有 dsh-better-sidebar。 */
+function hasBetterSidebar(ctx: ClientContext): boolean {
+  const face = (ctx as ClientContext & { betterSidebar?: BetterSidebarFace }).betterSidebar;
+  return face !== undefined && typeof face.registerTab === "function";
+}
+
+/** 装了 dsh-better-sidebar 时，在它的 tab 体系里注册入口（这是唯一的右侧栏入口）。 */
 function registerBetterSidebar(ctx: ClientContext): void {
   withService(
     ctx,
@@ -189,88 +200,10 @@ function registerBetterSidebar(ctx: ClientContext): void {
   );
 }
 
-/**
- * 主区页面入口：`main` 是带 key 的主面板，左侧栏面板列表里的同名条目点击后打开它。
- * 与右侧栏无关，任何宿主都会显示，作为最稳的兜底入口。
- */
-function registerMainPanel(ctx: ClientContext): void {
-  const current = ctx.uiSession?.adapter?.current;
-  withService(
-    ctx,
-    ["uiSession"],
-    (scoped) => {
-      const source =
-        (scoped as ClientContext & { uiSession?: ClientContext["uiSession"] }).uiSession?.adapter?.current ?? current;
-      const page = ctx.slots.inject("main", () =>
-        ctx.slots.register(
-          { name: "main", key: MAIN_PANEL_ID, locale: NAMESPACE },
-          () => <SessionPanel source={source} />,
-        ),
-      );
-      const entry = ctx.slots.inject("sidebar.panellist", () =>
-        ctx.slots.register(
-          { name: "sidebar.panellist", id: MAIN_PANEL_ID, order: 30, label: title, locale: NAMESPACE },
-          () => <span aria-hidden="true">◍</span>,
-        ),
-      );
-      return () => {
-        page();
-        entry();
-      };
-    },
-    "compact-cat: main entry",
-  );
-}
-
-/** 主栏页面：读当前会话，随选择变化重新取数。 */
-function SessionPanel({ source }: { source: CurrentSession | undefined }) {
-  const sessionId = useCurrentSessionId(source);
-  return <TrajectoryPanel sessionId={sessionId} />;
-}
-
-/**
- * 悬浮入口：挂在 frame 级的 `shell.overlay` 里，右下角一个按钮。
- * 侧栏里有没有入口取决于装了哪个侧栏实现，没法可靠探测，所以这里始终提供。
- */
-function installLauncher(ctx: ClientContext): void {
-  const current = ctx.uiSession?.adapter?.current;
-  // 走 webServer 的只读路由需要浏览器会话认证；从入口地址的 token 换一次 cookie。
-  void ensureBrowserSession();
-  const dispose = ctx.slots.inject("shell.overlay", () =>
-    ctx.slots.register(
-      { name: "shell.overlay", key: "compact-cat-launcher", locale: NAMESPACE },
-      () => <TrajectoryLauncher current={current} />,
-    ),
-  );
-  ctx.effect(() => dispose, "compact-cat: launcher");
-}
-
-/**
- * 把入口地址里的 `token` 换成浏览器的认证 cookie（宿主 `/connect` 的约定）。
- * 入口地址被清理掉或已经换过时什么都不做。
- */
-async function ensureBrowserSession(): Promise<void> {
-  if (typeof location === "undefined") return;
-  const url = new URL(location.href);
-  const token = url.searchParams.get("token");
-  if (token === null || token.length === 0) return;
-  try {
-    await fetch(`/connect?token=${encodeURIComponent(token)}&interactions=none`, {
-      credentials: "same-origin",
-      redirect: "manual",
-      cache: "no-store",
-    });
-  } catch {
-    // 换 cookie 失败只影响轨迹取数，不影响插件其余部分。
-  }
-}
-
 export function apply(ctx: ClientContext): void {
   ctx.effect(() => ctx.locale.register(NAMESPACE, { zh, en }), "compact-cat: dictionaries");
   registerTabType(ctx);
-  registerMainPanel(ctx);
   registerBetterSidebar(ctx);
-  installLauncher(ctx);
   ctx.effect(
     () =>
       ctx.slots.inject("sidebar.right.pane.tab", () =>

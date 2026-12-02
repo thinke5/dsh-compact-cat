@@ -54,11 +54,3 @@ export const styles = `
 .cc-dialogbody{padding:10px;overflow:auto;max-height:76vh;}
 [data-density="comfort"] .cc-row{padding-top:5px;padding-bottom:5px;}
 `;
-
-/** 悬浮入口的样式：自带固定定位，不依赖宿主布局。 */
-export const launcherStyles = `
-.cc-launcher{position:fixed;right:16px;bottom:16px;z-index:2147483000;display:flex;flex-direction:column;align-items:flex-end;gap:8px;font-size:12px;}
-.cc-launcher-panel{width:min(420px,calc(100vw - 32px));height:min(640px,calc(100vh - 96px));overflow:hidden;border:1px solid var(--dsw-alias-border-neutral,#e4e1db);border-radius:12px;background:var(--dsw-alias-bg-layer-1,#fff);box-shadow:0 12px 32px rgba(0,0,0,.18);}
-.cc-launcher-button{border:1px solid var(--dsw-alias-border-neutral,#e4e1db);border-radius:999px;padding:8px 14px;font-size:12px;cursor:pointer;background:var(--dsw-alias-bg-layer-1,#fff);color:inherit;box-shadow:0 4px 14px rgba(0,0,0,.12);}
-.cc-launcher-button[aria-pressed="true"]{border-color:var(--dsw-alias-accent-primary,#0f7a5a);color:var(--dsw-alias-accent-primary,#0f7a5a);}
-`;
