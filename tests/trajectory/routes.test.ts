@@ -98,6 +98,23 @@ describe("路由注册", () => {
     // 非回环 Host（DNS rebinding）同样拒绝
     expect(await write({ ...base, method: "GET", url: `${LIST_PATH}?session=s1`, headers: { host: "evil.example" } })).toBe(403);
     expect(await write({ ...base, method: "GET", url: `${LIST_PATH}?session=s1`, headers: { host: "localhost:1" } })).toBe(200);
+    // 宿主有连接服务时以它的认证结论为准：未登录的浏览器请求不能拿到数据。
+    const registeredAuth: unknown[] = [];
+    installRoutes(
+      {
+        webServer: { register: (route) => { registeredAuth.push(route); return () => {}; } },
+        connection: { requestRejection: () => 401 },
+      },
+      store(),
+      20,
+    );
+    const denied = await new Promise<number>((resolve) => {
+      void (registeredAuth[0] as { handler: (req: unknown, res: unknown) => Promise<void> }).handler(
+        { method: "GET", url: `/api/compact-cat/trajectory?session=s1`, headers: { host: "localhost:1" } },
+        { writeHead: (code: number) => resolve(code), end: () => {} },
+      );
+    });
+    expect(denied).toBe(401);
   });
 
   it("没有 webServer 时安静地什么都不做", () => {

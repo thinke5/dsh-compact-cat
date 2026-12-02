@@ -15,8 +15,11 @@ export const DETAIL_PATH = `${ROUTE_PREFIX}/detail`;
 export interface RouteHost {
   /** koa 风格的 HTTP 服务；注册返回清理函数。 */
   webServer?: { register(route: WebRoute): () => void };
-  /** 宿主自己的信任校验；存在时优先使用。 */
-  connection?: { requestRejection?(request: Request): number | undefined };
+  /**
+   * 宿主连接服务：`/api` 前缀由它独占，浏览器打开页面时换来的会话 cookie
+   * 只对它那套校验有效，所以这里用它的 `requestRejection` 做鉴权。
+   */
+  connection?: { requestRejection?(request: NodeRequest): number | undefined };
 }
 
 interface WebRoute {
@@ -69,16 +72,19 @@ function sameOrigin(request: NodeRequest): boolean {
 }
 
 /**
- * 围栏：只读方法、回环 Host、同源 Origin，拒绝浏览器标记的跨站请求；
- * 宿主有 connection 时再按它自己的信任策略校验一次。
+ * 围栏：只读方法、回环 Host、同源 Origin，拒绝浏览器标记的跨站请求。
+ * 宿主有 connection 服务时，它才是浏览器登录 cookie 的权威：认证失败就拒绝。
  */
-function fence(request: NodeRequest, host: RouteHost, parsed: Request): number | undefined {
+function fence(request: NodeRequest, host: RouteHost): number | undefined {
   if (request.method !== "GET" && request.method !== "HEAD") return 405;
   if (!loopbackHost(request)) return 403;
   if (header(request, "sec-fetch-site") === "cross-site") return 403;
   if (!sameOrigin(request)) return 403;
-  const rejection = host.connection?.requestRejection?.(parsed);
-  if (rejection !== undefined) return rejection;
+  const connection = host.connection;
+  if (typeof connection?.requestRejection === "function") {
+    const rejection = connection.requestRejection.call(connection, request);
+    if (rejection !== undefined) return rejection;
+  }
   return undefined;
 }
 
@@ -132,8 +138,13 @@ function handlerOf(
   return (req, res) => {
     const request = new Request(`http://${hostOf(req) ?? "localhost"}${req.url ?? "/"}`, {
       method: req.method === "HEAD" ? "HEAD" : "GET",
+      headers: Object.fromEntries(
+        Object.entries(req.headers).flatMap(([key, value]) =>
+          typeof value === "string" ? [[key, value]] : [],
+        ),
+      ),
     });
-    const rejection = fence(req, host, request);
+    const rejection = fence(req, host);
     let response: Response;
     try {
       response = rejection === undefined ? route.answer(request) : json(rejection, { error: "rejected" });
