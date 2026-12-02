@@ -44,6 +44,31 @@ export async function disposeCompaction(instance: any): Promise<void> {
   }
 }
 
+/**
+ * 宿主上下文上是否有 webServer / connection 服务（状态日志用）。
+ * 一律走 `get()`：未在插件 `inject` 里声明的服务，`ctx.webServer` 这类访问器会抛
+ * “cannot get property … without inject”，而 `get()` 只是返回 undefined。
+ */
+export function hostFaces(ctx: any): { webServer: boolean; connection: boolean } {
+  const get = (name: string): unknown => {
+    try {
+      return typeof ctx?.get === "function" ? ctx.get(name) : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  return { webServer: Boolean(get("webServer")), connection: Boolean(get("connection")) };
+}
+
+/** 读取一个可选服务；未声明 inject 或未就绪时返回 undefined。 */
+export function optionalService(ctx: any, name: string): any {
+  try {
+    return typeof ctx?.get === "function" ? ctx.get(name) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** 宿主上下文上读取 tokenMeter 的键。 */
 export function tokenMeterOf(ctx: any): TokenMeterLike | undefined {
   const meter = ctx?.tokenMeter;

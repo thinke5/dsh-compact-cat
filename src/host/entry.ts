@@ -10,7 +10,7 @@ const YIELDED = "spine: 已有其他插件提供压缩服务，本插件不注�
  * 构造函数本身不 `new` 任何 Cordis 服务——否则加载或卸载中途抛错会把
  * 已经注册的 `compaction` 留在作用域里，热重载下一次就撞名。
  */
-import { loadCompactionBasic, loadSchema } from "./adapter.js";
+import { hostFaces, loadCompactionBasic, loadSchema, optionalService } from "./adapter.js";
 import { configSchema, hostConfig, pluginConfig } from "../config/index.js";
 import { createStore } from "./store.js";
 import { installRoutes } from "./routes.js";
@@ -58,15 +58,32 @@ export function createStock(ctx: any, config: any): unknown {
 
 function installTrajectory(ctx: any, config: any): void {
   const settings = pluginConfig(config);
-  if (!settings.inspectorEnabled) return;
+  if (!settings.inspectorEnabled) {
+    ctx.logger?.info?.("[compact-cat] 轨迹已关闭（inspectorEnabled=false）");
+    return;
+  }
   try {
     const store = createStore(ctx, { recentTurns: settings.recentTurns });
-    const dispose = installRoutes(
-      { webServer: ctx.webServer, connection: ctx.connection },
-      store,
-      settings.recentTurns,
-    );
-    ctx.effect(() => dispose, "compact-cat: trajectory routes");
+    // webServer 在激活时可能还没就绪，用 inject 等它出现再注册（条目整体重跑）。
+    const install = (scoped: any): void => {
+      const webServer = optionalService(scoped, "webServer");
+      // connection 与 webServer 同时提供；它还没到时只注册兜底的 webServer 路由。
+      const connection = optionalService(scoped, "connection");
+      const dispose = installRoutes(
+        { webServer, connection, connectionFetch: connection?.fetch },
+        store,
+        settings.recentTurns,
+        scoped.logger ?? ctx.logger,
+      );
+      scoped.effect(() => dispose, "compact-cat: trajectory routes");
+      const faces = hostFaces(scoped);
+      (scoped.logger ?? ctx.logger)?.info?.(
+        `[compact-cat] 轨迹路由已装配 webServer=${faces.webServer} connection=${faces.connection}`,
+      );
+    };
+    // 等 webServer 与 connection 都就绪后再注册：两者由同一次激活提供，缺一不可。
+    if (typeof ctx.inject === "function") ctx.inject(["webServer"], install);
+    else install(ctx);
   } catch (error) {
     ctx.logger?.warn?.(`spine: 轨迹路由未注册：${toError(error).message}`);
   }
@@ -85,6 +102,8 @@ export default class CompactCatEntry {
    */
   async install(): Promise<void> {
     const { ctx, config } = this;
+    ctx.logger?.info?.("[compact-cat] install 开始");
+    console.error?.("[compact-cat] install 开始");
     installTrajectory(ctx, config);
     const reason = loadError?.message ?? "engine missing";
     if (!Engine && !Stock) throw new Error(NOT_TAKEOVER + reason);

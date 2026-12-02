@@ -422,22 +422,40 @@ function SlowNotice({ t }: { t: Translator }) {
 }
 
 /** 侧栏 tab 的根组件。 */
-/** 宿主 tab 信息读取失败时不让整页白屏：就地显示一句提示即可。 */
-export class TabErrorBoundary extends Component<{ children?: ReactNode }, { failed: boolean }> {
-  static getDerivedStateFromError(): { failed: boolean } {
-    return { failed: true };
-  }
+type BoundaryProps = { children?: ReactNode };
+type BoundaryState = { failed: boolean };
 
-  constructor(props: { children?: ReactNode }) {
-    super(props);
-    // 不依赖类字段初始化：插件产物按不同构建目标打包，显式构造更稳。
-    this.state = { failed: false };
-  }
+/**
+ * 错误边界必须继承 `React.Component`。宿主把插件客户端包当按需工厂执行，
+ * 工厂体会在 `React` 绑定初始化之前运行，类继承表达式那一刻求值就会抛
+ * “Class extends value undefined”，整个客户端包因此不注册。所以这里把
+ * `extends` 包进一个函数，首次渲染时才求值。
+ */
+function createBoundary(): ComponentType<BoundaryProps> {
+  const Base = Component;
+  return class Boundary extends Base<BoundaryProps, BoundaryState> {
+    constructor(props: BoundaryProps) {
+      super(props);
+      this.state = { failed: false };
+    }
 
-  override render(): ReactNode {
-    if (this.state.failed) return <div className="cc-empty">{en["state.error"]}</div>;
-    return this.props.children;
-  }
+    static getDerivedStateFromError(): BoundaryState {
+      return { failed: true };
+    }
+
+    override render(): ReactNode {
+      return this.state.failed ? <div className="cc-empty">{en["state.error"]}</div> : this.props.children;
+    }
+  };
+}
+
+let boundary: ComponentType<BoundaryProps> | undefined;
+
+/** 单例边界：模块加载时不执行 `extends`，首次渲染才构造。 */
+export function TabErrorBoundary(props: BoundaryProps): ReactNode {
+  boundary ??= createBoundary();
+  const Boundary = boundary as ComponentType<BoundaryProps>;
+  return <Boundary {...props} />;
 }
 
 export function TrajectoryView({ sessionId, openTab, visible = true }: ViewProps) {

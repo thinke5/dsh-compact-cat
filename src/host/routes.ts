@@ -16,10 +16,23 @@ export interface RouteHost {
   /** koa 风格的 HTTP 服务；注册返回清理函数。 */
   webServer?: { register(route: WebRoute): () => void };
   /**
+   * 宿主连接服务提供的精确 Fetch 路由（`/api/**` 由它独占）：
+   * 鉴权由连接服务完成，到达这里的请求一定是已认证的 owner。
+   */
+  connectionFetch?: { register(route: FetchRoute): () => unknown };
+  /**
    * 宿主连接服务：`/api` 前缀由它独占，浏览器打开页面时换来的会话 cookie
    * 只对它那套校验有效，所以这里用它的 `requestRejection` 做鉴权。
    */
   connection?: { requestRejection?(request: NodeRequest): number | undefined };
+}
+
+/** connection.fetch 的一条精确路由。 */
+export interface FetchRoute {
+  path: string;
+  methods: readonly string[];
+  requestBody: "none" | "buffered" | "stream";
+  fetch(request: Request): Promise<Response>;
 }
 
 interface WebRoute {
@@ -169,20 +182,62 @@ function handlerOf(
   };
 }
 
-/** 注册全部路由并返回清理函数；宿主没有 webServer 时返回空清理函数。 */
-export function installRoutes(host: RouteHost, store: Store, recentTurns: number): () => void {
-  const server = host.webServer;
-  if (server === undefined || typeof server.register !== "function") return () => {};
+/**
+ * 注册全部路由并返回清理函数。
+ *
+ * 首选 `connection.fetch`：浏览器的 `/api/**` 请求由连接服务鉴权并分发，精确 Fetch 路由
+ * 会被直接命中；`webServer` 上的同名路径虽然也注册了，但会被连接服务的 `/api` 前缀
+ * 抢先接手，只能作为非 Web 组合（例如 headless）的兜底。
+ */
+export function installRoutes(
+  host: RouteHost,
+  store: Store,
+  recentTurns: number,
+  logger?: { info?(message: string): void; warn?(message: string): void },
+): () => void {
   const disposers: (() => void)[] = [];
+  const fetchRegistry = host.connectionFetch;
+  if (fetchRegistry !== undefined && typeof fetchRegistry.register === "function") {
+    for (const route of createRoutes(store, recentTurns)) {
+      try {
+        const dispose = fetchRegistry.register({
+          path: route.path,
+          methods: ["GET", "HEAD"],
+          requestBody: "none",
+          fetch: async (request) => route.answer(request),
+        });
+        disposers.push(() => void dispose());
+        logger?.info?.(`[compact-cat] fetch 路由已注册 ${route.path}`);
+      } catch (error) {
+        logger?.warn?.(`[compact-cat] fetch 路由注册失败 ${route.path} ${String(error)}`);
+      }
+    }
+    if (disposers.length > 0) return () => disposeAll(disposers);
+  }
+  const server = host.webServer;
+  if (server === undefined || typeof server.register !== "function") {
+    logger?.warn?.("[compact-cat] 宿主没有可用的路由注册面，轨迹路由未注册");
+    return () => {};
+  }
   for (const route of createRoutes(store, recentTurns)) {
     try {
       const dispose = server.register({ kind: "exact", path: route.path, handler: handlerOf(host, route) });
       disposers.push(dispose);
-    } catch {
+      logger?.info?.(`[compact-cat] webServer 路由已注册 ${route.path}`);
+    } catch (error) {
       // 路由重复注册属于装配错误；不拖垮插件，其余路由照常注册。
+      logger?.warn?.(`[compact-cat] webServer 路由注册失败 ${route.path} ${String(error)}`);
     }
   }
-  return () => {
-    for (const dispose of disposers) dispose();
-  };
+  return () => disposeAll(disposers);
+}
+
+function disposeAll(disposers: (() => void)[]): void {
+  for (const dispose of disposers) {
+    try {
+      dispose();
+    } catch {
+      // 清理失败不应阻止卸载。
+    }
+  }
 }

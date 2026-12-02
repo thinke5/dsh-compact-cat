@@ -72,7 +72,40 @@ describe("只读轨迹路由", () => {
   });
 });
 
+describe("宿主服务访问", () => {
+  it("没有 inject 声明的服务用 get 读，不能用访问器", async () => {
+    const { hostFaces } = await import("../../src/host/adapter.js");
+    const guarded = {
+      get: (name: string) => (name === "webServer" ? { register: () => () => {} } : undefined),
+      config: (name: string) => {
+        throw new Error(`cannot get property "${name}" without inject`);
+      },
+    };
+    expect(hostFaces({
+      get: guarded.get,
+      get webServer(): unknown {
+        return guarded.config("webServer");
+      },
+    })).toEqual({ webServer: true, connection: false });
+  });
+});
+
 describe("路由注册", () => {
+  it("有 connection.fetch 时注册成宿主的精确 Fetch 路由", async () => {
+    const registered: { path: string; methods: readonly string[]; fetch(request: Request): Promise<Response> }[] = [];
+    const dispose = installRoutes(
+      { connectionFetch: { register: (route) => { registered.push(route); return () => {}; } } },
+      store(),
+      20,
+    );
+    expect(registered.map((route) => route.path).sort()).toEqual([DETAIL_PATH, LIST_PATH].sort());
+    expect(registered[0]!.methods).toEqual(["GET", "HEAD"]);
+    const route = registered.find((item) => item.path === LIST_PATH)!;
+    const response = await route.fetch(new Request(`http://localhost${LIST_PATH}?session=s1`));
+    expect(response.status).toBe(200);
+    expect(typeof dispose).toBe("function");
+  });
+
   it("拒绝跨站 Origin 与非只读方法", async () => {
     const registered: { path: string; handler: (req: unknown, res: unknown) => Promise<void> }[] = [];
     const result = installRoutes(
