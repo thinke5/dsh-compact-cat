@@ -64,8 +64,9 @@ function installTrajectory(ctx: any, config: any): void {
   }
   try {
     const store = createStore(ctx, { recentTurns: settings.recentTurns });
-    // webServer 在激活时可能还没就绪，用 inject 等它出现再注册（条目整体重跑）。
-    const install = (scoped: any): void => {
+    // webServer 在激活时可能还没就绪：用 inject 等它出现。
+    // inject 的回调里不能再注册 effect（宿主报 “Invalid effect”），所以只返回清理函数。
+    const install = (scoped: any): (() => void) => {
       const webServer = optionalService(scoped, "webServer");
       // connection 与 webServer 同时提供；它还没到时只注册兜底的 webServer 路由。
       const connection = optionalService(scoped, "connection");
@@ -75,15 +76,17 @@ function installTrajectory(ctx: any, config: any): void {
         settings.recentTurns,
         scoped.logger ?? ctx.logger,
       );
-      scoped.effect(() => dispose, "compact-cat: trajectory routes");
       const faces = hostFaces(scoped);
       (scoped.logger ?? ctx.logger)?.info?.(
         `[compact-cat] 轨迹路由已装配 webServer=${faces.webServer} connection=${faces.connection}`,
       );
+      return dispose;
     };
-    // 等 webServer 与 connection 都就绪后再注册：两者由同一次激活提供，缺一不可。
-    if (typeof ctx.inject === "function") ctx.inject(["webServer"], install);
-    else install(ctx);
+    if (typeof ctx.inject === "function") {
+      // 一次等齐：注入回调里不能再注册 effect，也不能再调用 inject。
+      ctx.inject(["webServer", "connection"], install);
+    }
+    else ctx.effect(() => install(ctx), "compact-cat: trajectory routes");
   } catch (error) {
     ctx.logger?.warn?.(`spine: 轨迹路由未注册：${toError(error).message}`);
   }
@@ -91,8 +94,26 @@ function installTrajectory(ctx: any, config: any): void {
 
 export default class CompactCatEntry {
   /** webServer 与 connection 是可选能力：缺失时轨迹路由不注册，其余功能照常。 */
-  static inject = ["llm", "tokenMeter", "sessions"];
+  /** 依赖尽量少：缺一个服务整条插件都不会激活，而轨迹只需要会话与计量。 */
+  static inject = ["sessions"];
   static Config = Schema ?? Stock?.Config ?? Engine?.Config;
+
+  /**
+   * 加载器把本条目当作**对象插件**处理：只认 `apply`。类上的 `install()` 生命周期不会被
+   * 调度，所以入口改用 `apply` 建实例并跑安装，返回清理函数。`install()` 保留给直接
+   * 构造的调用方（测试、嵌入）。
+   */
+  static apply = (ctx: any, config: any): (() => void) => {
+    const entry = new CompactCatEntry(ctx, config);
+    let disposed = false;
+    const pending = entry.install().catch((error: unknown) => {
+      if (!disposed) ctx.logger?.warn?.(`spine: 激活失败：${toError(error).message}`);
+    });
+    return () => {
+      disposed = true;
+      void pending;
+    };
+  };
 
   constructor(readonly ctx: any, readonly config: any) {}
 

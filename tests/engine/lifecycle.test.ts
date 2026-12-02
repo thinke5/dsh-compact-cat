@@ -2,10 +2,18 @@ import { describe, expect, it } from "vite-plus/test";
 import { mountService, takeoverDecision } from "../../src/engine/lifecycle.js";
 import { disposeCompaction } from "../../src/host/adapter.js";
 
-/** 最小上下文替身：只有本插件能写到的字段。 */
+/**
+ * 最小上下文替身：服务一律用 `get()` 读（插件没在 inject 里声明 compaction，
+ * 访问器会抛错，所以替身也不提供访问器）。
+ */
 function makeCtx(state = 2) {
   const fiber = { state } as { state: number; dispose?: () => Promise<void> };
-  return { fiber, get: () => undefined } as { fiber: { state: number }; get: () => unknown };
+  const ctx = {
+    fiber,
+    get: (name: string) => (name === "compaction" ? ctx.compaction : undefined),
+    compaction: undefined as unknown,
+  };
+  return ctx;
 }
 
 function service(owner: unknown, spy?: { disposed: number }) {

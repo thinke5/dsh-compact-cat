@@ -25,7 +25,12 @@ export type TokenMeterLike = {
  * `service "compaction" has been registered at <...>`。
  */
 export function currentCompaction(ctx: any): any {
-  return ctx?.get?.("compaction") ?? ctx?.compaction;
+  // compaction 不在插件 inject 里（引擎自己会注册它），只能用 get() 读。
+  try {
+    return typeof ctx?.get === "function" ? ctx.get("compaction") : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** 卸载一个由插件自己创建的压缩服务实例：调 dispose，并清掉它注册的 Cordis 提供。 */

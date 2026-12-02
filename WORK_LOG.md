@@ -30,6 +30,9 @@
 - 客户端包在宿主的「按需工厂」里执行时，`React` 绑定还没初始化：模块顶层出现 `class X extends React.Component` 会在继承表达式那一刻抛 `Class extends value undefined`，整个客户端包不注册、面板一片空白且没有报错。类继承必须包进函数，首次渲染再求值。
 - 可选服务一律用 `ctx.get(name)` 读，不要用 `ctx.connection` / `ctx.webServer` 访问器：未在插件 `inject` 里声明的服务会抛 “cannot get property … without inject”，被 catch 吞掉后表现为路由静默缺失。
 - 浏览器请求 `/api/**` 由宿主连接服务独占分发：路由要注册到 `ctx.connection.fetch`（精确 Fetch 路由，鉴权由连接服务完成），只注册在 `webServer` 上会被 `/api` 前缀抢先接手而 404。
+- 加载器把本条目当**对象插件**交给 cordis：只读 `apply`，类上的 `install()` 生命周期不会被调度（`isConstructor` 契约只适用于函数/类形态）。入口必须有静态 `apply`，在里面建实例并 `install()`。判断依据是 cordis `Registry.resolve` + `Fiber._runner.execute` 读的是 `runtime.callback`，而加载器给的是 `unwrapExports(module)` 后的类对象。
+- cordis 的 `ctx.inject(services, cb)` 回调里**不能再注册 effect**（报 “Invalid effect”），也不能在回调里再 `inject`；要做的事在回调里直接做，清理靠返回值。
+- `compaction` / `webServer` / `connection` 都不能用访问器读：凡不在 `static inject` 里的服务，`ctx.xxx` 访问器会抛 “cannot get property … without inject”，一律用 `ctx.get()`。需要等就绪的服务在 `inject` 里一次列齐。
 - 审阅补丁：路由围栏要求回环 Host（防 DNS rebinding）、拒绝 `sec-fetch-site: cross-site`、同源 Origin，并保证读会话抛错时回 500 而不是挂起；错误边界类要显式在构造函数里赋 `state`，不依赖类字段初始化（插件按不同构建目标打包时它会丢）。
 - UI 证据不依赖宿主 GUI 的登录态：用 `lib/client.js` 的真实产物在本地页面里按 `__ModuleLoader__` 约定加载，取数走同一份 host 路由代码（`.tmp/plugin-harness.cjs`、`.tmp/serve-route.ts`，均不入库）。宿主注入的 `useTabInfo` 在浏览器里可以没有，组件必须能退回 `sideSessionId` 直接注入。
 - 侧栏 tab 类型必须用 `sidebarRightTabs.register` 与 `sidebar.right.pane.tab` 两步注册，第二步的键是第一步的 `id`；会话 id 从 slot 注入的 `useTabInfo()`（或直接注入的 `sideSessionId`）取，不在组件里额外依赖宿主服务。
