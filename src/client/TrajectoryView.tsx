@@ -19,11 +19,11 @@ import {
   PAGE,
   POLL_INTERVAL,
   REQUEST_TIMEOUT,
-  backoffDelay,
   nextTurnsParam,
   shouldFetch,
   timeoutSignal,
 } from "./poll.js";
+import { hintKeyOf, isRetryablePending, nextDelay, statusOf } from "./failure.js";
 import { defaultOpenTurns, reconcileOpenTurns } from "./turn-state.js";
 import { LoadEarlier, TurnBlock, formatTokens } from "./turns.js";
 import { en, type LocaleKey } from "./locales.js";
@@ -404,12 +404,16 @@ function DetailDock({
  * - `turns` 是本面板显式下发的窗口，0 表示走宿主配置的默认窗口；
  * - `nonce` 变化即重新取数（重试按钮靠它，ref 递增不会让 effect 重跑）；
  * - 每次请求都带超时，否则挂起的请求让 `finally` 永不执行、轮询彻底停摆；
- * - 失败按连续次数退避；成功后失败计数清零。
+ * - 失败按连续次数退避；成功后失败计数清零；
+ * - 暂态 404（重启后路由/会话尚未就绪）在 `PENDING_ATTEMPTS` 次内静默重试，
+ *   不写成失败状态——否则表现为“重启后先显示失败，刷新后成功”。
  */
 function useTrajectory(sessionId: string | undefined, visible: boolean) {
   const [snapshot, setSnapshot] = useState<TrajectorySnapshot | undefined>();
   // 保存失败原因（状态码或网络错误），面板据此给出可读的诊断。
   const [error, setError] = useState<string | undefined>();
+  // 失败的状态码：决定提示文案（只有 401/403 才说登录凭据）。
+  const [status, setStatus] = useState<number | undefined>();
   const [turns, setTurns] = useState(0);
   // 重试计数：必须是有 state 的依赖，`ref.current` 变化不会触发重渲染。
   const [nonce, setNonce] = useState(0);
@@ -419,6 +423,8 @@ function useTrajectory(sessionId: string | undefined, visible: boolean) {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     let failures = 0;
+    // 连续 404 的次数：与 `failures` 分开记，404 期间不参与退避。
+    let pending = 0;
     const schedule = (delay: number): void => {
       timer = setTimeout(() => void tick(), delay);
     };
@@ -435,14 +441,26 @@ function useTrajectory(sessionId: string | undefined, visible: boolean) {
         if (controller.signal.aborted) return;
         setSnapshot(next);
         setError(undefined);
+        setStatus(undefined);
         failures = 0;
+        pending = 0;
         schedule(POLL_INTERVAL);
       } catch (reason) {
         // 只有外层中止才彻底停；超时按一次失败处理，否则轮询会被挂起的请求拖死。
         if (controller.signal.aborted) return;
+        const code = handle.timedOut() ? undefined : statusOf(reason);
+        if (isRetryablePending(code, pending + 1)) {
+          pending += 1;
+          schedule(nextDelay(code, failures));
+          return;
+        }
         failures += 1;
-        setError(handle.timedOut() ? "timeout" : ((reason as Error)?.message ?? "unknown"));
-        schedule(backoffDelay(failures));
+        pending = 0;
+        setStatus(code);
+        setError(
+          handle.timedOut() ? "timeout" : ((reason as Error)?.message ?? "unknown"),
+        );
+        schedule(nextDelay(code, failures));
       } finally {
         handle.dispose();
       }
@@ -454,7 +472,7 @@ function useTrajectory(sessionId: string | undefined, visible: boolean) {
     };
   }, [sessionId, turns, visible, nonce]);
   const reload = useCallback(() => setNonce((value) => value + 1), []);
-  return { snapshot, error, turns, setTurns, reload };
+  return { snapshot, error, status, turns, setTurns, reload };
 }
 
 /**
@@ -519,7 +537,7 @@ export function TrajectoryView({ sessionId, openTab, visible = true }: ViewProps
   const t = useMemo(() => translatorFor(currentLang()), []);
   useEffect(ensureStyle, []);
   // 轮数 0 表示宿主配置的默认窗口；翻页在 useTrajectory 里换算成追加量。
-  const { snapshot, error, turns, setTurns, reload } = useTrajectory(sessionId, visible);
+  const { snapshot, error, status, turns, setTurns, reload } = useTrajectory(sessionId, visible);
   // 展开的轮次集合：在里面就展开。默认只有最新一轮，见下面的对账 effect。
   const [openTurns, setOpenTurns] = useState<ReadonlySet<number>>(new Set());
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(new Set());
@@ -651,7 +669,7 @@ export function TrajectoryView({ sessionId, openTab, visible = true }: ViewProps
           ) : error !== undefined && snapshot === undefined ? (
             <div className="cc-empty">
               <div className="cc-error">{`${t("state.error")} · ${error}`}</div>
-              <div className="cc-note">{t("state.errorHint")}</div>
+              <div className="cc-note">{t(hintKeyOf(status))}</div>
               <button type="button" className="cc-btn" onClick={reload}>
                 {t("state.retry")}
               </button>

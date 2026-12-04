@@ -30,7 +30,8 @@ export const zh = {
   "state.retry": "重试",
   "state.stale": "数据可能已过期：最近几次读取失败，下面仍是上一次成功读取的结果。",
   "state.paused": "面板未打开，暂停读取。打开侧栏后自动继续。",
-  "state.errorHint":
+  "state.errorHint": "读取失败：稍后会自动重试；持续失败可点“重试”或刷新页面。",
+  "state.errorHintAuth":
     "读取失败：浏览器可能还没有宿主的登录凭据。请从 DSH 打印的带 token 的地址打开页面，或刷新后重试。",
   "badge.hidden": "已压缩",
   "badge.error": "报错",
@@ -111,6 +112,8 @@ export const en = {
   "state.stale": "Data may be stale: the latest reads failed, so this is the last successful result.",
   "state.paused": "Panel is closed, reading is paused. It resumes when the sidebar is open.",
   "state.errorHint":
+    "Failed to load: it retries automatically; if it keeps failing, click Retry or reload the page.",
+  "state.errorHintAuth":
     "Failed to load: the browser may lack the host's login cookie. Open the tokenized URL DSH printed, or reload and retry.",
   "badge.hidden": "Compacted",
   "badge.error": "Error",

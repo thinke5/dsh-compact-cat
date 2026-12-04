@@ -3,6 +3,7 @@
  * 只 GET；不写任何状态。返回值一律过 `parse.ts` 的运行时校验，不直接 `as` 成领域类型。
  */
 import type { DetailView, TrajectorySnapshot } from "../trajectory/types.js";
+import { HttpError } from "./failure.js";
 import { parseDetail, parseSnapshot } from "./parse.js";
 
 export const LIST_PATH = "/api/compact-cat/trajectory";
@@ -30,7 +31,7 @@ export async function fetchSnapshot(
     cache: "no-store",
     signal,
   });
-  if (!response.ok) throw new Error(`trajectory ${response.status}`);
+  if (!response.ok) throw new HttpError(response.status, "trajectory");
   return parseSnapshot(await readJson(response));
 }
 
@@ -47,6 +48,6 @@ export async function fetchDetail(
     cache: "no-store",
     signal,
   });
-  if (!response.ok) throw new Error(`detail ${response.status}`);
+  if (!response.ok) throw new HttpError(response.status, "detail");
   return parseDetail(await readJson(response));
 }

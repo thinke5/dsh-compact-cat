@@ -213,7 +213,12 @@ export function createRoutes(
         const sessionId = sessionOf(url);
         if (sessionId === undefined) return json(400, { error: "missing session" });
         const turns = recentTurnsOf(url, recentTurns);
-        if (!store.has(sessionId)) return json(404, { error: "session not found" });
+        if (!store.has(sessionId)) {
+          // 浏览器把 404 当暂态重试（重启后路由/会话都可能还没就绪），所以这里必须留痕：
+          // 没有这条日志就分不清“路由压根没注册”和“会话还没进宿主会话表”。
+          trace(`轨迹 404：会话不在宿主会话表里 session=${sessionId} turns=${turns}`);
+          return json(404, { error: "session not found" });
+        }
         const snapshot = guarded(`轨迹投影 session=${sessionId} turns=${turns}`, () =>
           store.snapshot(sessionId, turns),
         );

@@ -364,8 +364,25 @@ describe("路由注册", () => {
     }
   });
 
-  it("取数抛错时返回 500，并把原因写进诊断通道", async () => {
+  it("未知会话回 404 时写一条诊断，区分“路由未注册”与“会话未就绪”", async () => {
     const { setTraceSink } = await import("../../src/host/routes.js");
+    const lines: string[] = [];
+    const restore = setTraceSink((message) => {
+      lines.push(message);
+    });
+    try {
+      const route = createRoutes(store(), 20)[0]!;
+      const response = route.answer(new Request(`http://localhost${LIST_PATH}?session=nope`));
+      expect(response.status).toBe(404);
+      // 浏览器侧把 404 当暂态重试；真要排查时必须能从 diag 里看出是会话还没进会话表。
+      expect(lines.join("\n")).toContain("nope");
+      expect(lines.join("\n")).toContain("404");
+    } finally {
+      restore();
+    }
+  });
+
+  it("取数抛错时返回 500，并把原因写进诊断通道", async () => {    const { setTraceSink } = await import("../../src/host/routes.js");
     const lines: string[] = [];
     const restore = setTraceSink((message) => {
       lines.push(message);
