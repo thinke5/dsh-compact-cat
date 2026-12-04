@@ -6,9 +6,6 @@
 /** 条目类别。call 是工具调用（如 run_code），sub 是它的子调用（如 read）。 */
 export type ItemKind = "user" | "inject" | "assistant" | "call" | "sub" | "compaction";
 
-/** 不进入模型可见上下文的纯信息事件；仅用于统计与详情展示。 */
-export type InfoKind = "job";
-
 /** 回溯句柄指向的会话事件。 */
 export interface ItemRef {
   /** 会话事件序号；压缩后仍可按它读回原文。 */
@@ -17,17 +14,14 @@ export interface ItemRef {
   subCallId?: string;
 }
 
+/**
+ * 一段占用的 token 数。
+ *
+ * 只有 `input`：这里的口径是"进入模型可见上下文占多少"，结果 token 单独记在
+ * `ContextItem.resultTokens` 上。曾有一个恒为 0 的 `output` 字段，已删除。
+ */
 export interface TokenCount {
   input: number;
-  output: number;
-}
-
-/** 当前仍在模型可见上下文中的一段。 */
-export interface VisibleSegment {
-  ref: ItemRef;
-  text: string;
-  tokens: TokenCount;
-  isError: boolean;
 }
 
 /** 被 replace 遮蔽的一段：仍在会话日志里，只是模型看不见了。 */
@@ -41,7 +35,7 @@ export interface ContextItem {
   /** 同一父调用下唯一；子调用必须带父调用前缀。 */
   id: string;
   ref: ItemRef;
-  kind: ItemKind | InfoKind;
+  kind: ItemKind;
   /** 子调用或工具名，如 run_code / read / edit。 */
   tool?: string;
   /** 一行签名，例如 "read src/a.ts"。 */
@@ -116,7 +110,12 @@ export interface TrajectorySnapshot {
   measurement: "meter" | "estimate";
 }
 
-/** 策略判定。一期只用到 keep 与 defer。 */
+/**
+ * 策略判定。
+ *
+ * 一期只有 `defer`（未覆盖）；`keep` 是二期才会产出的动作，先留在类型里，
+ * 让"判定要么保留要么延后"这件事在类型上可表达。
+ */
 export type Decision = { action: "keep"; reason: string } | { action: "defer"; reason: string };
 
 export interface ItemDecision {
@@ -137,7 +136,6 @@ export interface DetailView {
   resultRaw?: string;
   /** 原始事件 JSON。 */
   raw?: string;
-  /** 该条目命中的策略判定，便于不依赖列表也能解释。 */
-  decision?: string;
+  /** 该条目的 token 占用；恒为字符估算（详情不走宿主计量）。 */
   tokens: TokenCount;
 }

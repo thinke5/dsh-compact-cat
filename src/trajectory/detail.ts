@@ -37,7 +37,12 @@ function shadowedText(events: readonly RawEvent[], seq: number): string | undefi
 }
 
 export interface DetailOptions {
-  /** 子调用 id：从父调用参数里切出对应的那一段源码/参数。 */
+  /**
+   * 子调用 id：只在标签上标明这是哪个子调用。
+   *
+   * 取数仍按 seq 取这条事件自己的内容，不从父调用参数里切片段——
+   * 早期文档声称会切片，实现并没有做，已按实际情况改写。
+   */
   subCallId?: string;
 }
 
@@ -92,7 +97,7 @@ export function buildDetail(
   const view: DetailView = {
     kind: event.type,
     label: `${event.type} #${event.seq}`,
-    tokens: { input: 0, output: 0 },
+    tokens: { input: 0 },
   };
   if (typeof payload.arguments === "string") view.arguments = payload.arguments;
   else if (payload.arguments !== undefined)
@@ -133,6 +138,5 @@ function tokensOf(content: string, name: string, call: string): TokenCount {
   return {
     input:
       content.length > 0 ? estimateText(content) + ROLE_OVERHEAD : estimateToolCall(name, call),
-    output: 0,
   };
 }
