@@ -14,20 +14,24 @@
   box-sizing: border-box;
 }
 
+/*
+ * 主题：宿主在 <body> 上切换 `data-ds-dark-theme`（设置里的浅色 / 深色 / 跟随系统都落到这一个
+ * 属性上），说明见 dsh-client-ui-theme 的 design-platform.css。这里不另建主题：
+ * - 宿主存在的语义变量（label-*、bg-layer-*、border-l*）直接用，自动跟随明暗；
+ * - 宿主没有的（描边层级、强调色、报错色、条色）从宿主的 `--dsw-static-*` 色板取，
+ *   暗色下换成同一色板里更亮的一档，保证对比度。
+ */
 .cc-root {
-  --dsw-alias-label-primary: #1b1b1a;
-  --dsw-alias-label-secondary: #6f6d68;
-  --dsw-alias-border-neutral: #e4e1db;
-  --dsw-alias-border-subtle: #efece6;
-  --dsw-alias-bg-layer-1: #fff;
-  --dsw-alias-bg-layer-2: #f3f1ec;
-  --dsw-alias-bg-layer-3: #e3f3ec;
-  --dsw-alias-accent-primary: #0f7a5a;
-  --cc-color-user: #0f7a5a;
-  --cc-color-inject: #a4620b;
-  --cc-color-assistant: #5c5a55;
-  --cc-color-call: #3b5bdb;
-  --cc-color-sub: #9a6bea;
+  --cc-line: var(--dsw-static-neutral-bluish-150);
+  --cc-line-subtle: var(--dsw-static-neutral-bluish-100);
+  --cc-accent: var(--dsw-static-deepseek-500);
+  --cc-danger: rgb(180, 35, 24);
+  --cc-scrim: rgba(20, 20, 20, 0.35);
+  --cc-color-user: var(--dsw-static-deepseek-500);
+  --cc-color-inject: rgb(164, 98, 11);
+  --cc-color-assistant: var(--dsw-static-neutral-bluish-700);
+  --cc-color-call: var(--dsw-static-blue-600);
+  --cc-color-sub: rgb(154, 107, 234);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -35,6 +39,20 @@
   min-height: 0;
   font-size: 12px;
   color: var(--dsw-alias-label-primary);
+}
+
+/* 暗色：文字、层次背景由宿主的语义变量自动跟随，这里只补宿主色板里不分明暗的那几档。 */
+body[data-ds-dark-theme] .cc-root {
+  --cc-line: var(--dsw-static-neutral-bluish-800);
+  --cc-line-subtle: var(--dsw-static-neutral-bluish-850);
+  --cc-accent: var(--dsw-static-deepseek-400);
+  --cc-danger: rgb(255, 138, 128);
+  --cc-scrim: rgba(0, 0, 0, 0.55);
+  --cc-color-user: var(--dsw-static-deepseek-400);
+  --cc-color-inject: rgb(232, 165, 71);
+  --cc-color-assistant: var(--dsw-static-neutral-bluish-300);
+  --cc-color-call: var(--dsw-static-blue-400);
+  --cc-color-sub: rgb(186, 154, 244);
 }
 
 .cc-bar {
@@ -53,7 +71,7 @@
 /* ---------- 按钮 ---------- */
 
 .cc-btn {
-  border: 1px solid var(--dsw-alias-border-neutral);
+  border: 1px solid var(--cc-line);
   background: var(--dsw-alias-bg-layer-1);
   color: inherit;
   border-radius: 6px;
@@ -68,8 +86,8 @@
 }
 
 .cc-btn[aria-pressed="true"] {
-  border-color: var(--dsw-alias-accent-primary);
-  color: var(--dsw-alias-accent-primary);
+  border-color: var(--cc-accent);
+  color: var(--cc-accent);
 }
 
 .cc-iconbtn {
@@ -79,7 +97,7 @@
   width: 24px;
   height: 24px;
   padding: 0;
-  border: 1px solid var(--dsw-alias-border-neutral);
+  border: 1px solid var(--cc-line);
   border-radius: 6px;
   background: var(--dsw-alias-bg-layer-1);
   color: var(--dsw-alias-label-secondary);
@@ -92,8 +110,8 @@
 }
 
 .cc-iconbtn[aria-pressed="true"] {
-  border-color: var(--dsw-alias-accent-primary);
-  color: var(--dsw-alias-accent-primary);
+  border-color: var(--cc-accent);
+  color: var(--cc-accent);
 }
 
 .cc-icon {
@@ -107,7 +125,7 @@
   justify-content: flex-start;
   height: 26px;
   padding: 0 3px;
-  border-bottom: 1px solid var(--dsw-alias-border-subtle);
+  border-bottom: 1px solid var(--cc-line-subtle);
   background: var(--dsw-alias-bg-layer-2);
 }
 
@@ -134,11 +152,11 @@
 }
 
 .cc-fold:active {
-  background: color-mix(in srgb, var(--dsw-alias-accent-primary) 14%, var(--dsw-alias-bg-layer-1));
+  background: color-mix(in srgb, var(--cc-accent) 14%, var(--dsw-alias-bg-layer-1));
 }
 
 .cc-fold:focus-visible {
-  outline: 2px solid var(--dsw-alias-accent-primary);
+  outline: 2px solid var(--cc-accent);
   outline-offset: 1px;
 }
 
@@ -162,7 +180,7 @@
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 4px 8px;
   padding: 6px 8px;
-  border: 1px solid var(--dsw-alias-border-neutral);
+  border: 1px solid var(--cc-line);
   border-radius: 8px;
   background: var(--dsw-alias-bg-layer-1);
 }
@@ -192,7 +210,7 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
-  border: 1px solid var(--dsw-alias-border-neutral);
+  border: 1px solid var(--cc-line);
   border-radius: 8px;
   background: var(--dsw-alias-bg-layer-1);
 }
@@ -203,10 +221,31 @@
   gap: 6px;
   align-items: center;
   padding: 3px 6px;
-  border-bottom: 1px solid var(--dsw-alias-border-subtle);
+  border-bottom: 1px solid var(--cc-line-subtle);
   cursor: pointer;
   content-visibility: auto;
   contain-intrinsic-size: auto 28px;
+}
+
+/* 条目配色：行按 `data-tint` 给自己的 `--cc-color`，圆点与色条只认这一个变量。 */
+.cc-row[data-tint="user"] {
+  --cc-color: var(--cc-color-user);
+}
+
+.cc-row[data-tint="inject"] {
+  --cc-color: var(--cc-color-inject);
+}
+
+.cc-row[data-tint="assistant"] {
+  --cc-color: var(--cc-color-assistant);
+}
+
+.cc-row[data-tint="call"] {
+  --cc-color: var(--cc-color-call);
+}
+
+.cc-row[data-tint="sub"] {
+  --cc-color: var(--cc-color-sub);
 }
 
 .cc-row:hover {
@@ -242,6 +281,17 @@
   opacity: 0.55;
 }
 
+/* 只有工具调用的助手消息：只是调用的载体，标签按提示性文字弱化。 */
+.cc-row[data-idle="true"] .cc-label {
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11px;
+  font-style: italic;
+}
+
+.cc-row[data-idle="true"] .cc-dot {
+  opacity: 0.45;
+}
+
 .cc-main {
   display: flex;
   align-items: center;
@@ -254,7 +304,7 @@
   height: 6px;
   border-radius: 50%;
   flex: none;
-  background: var(--cc-color, var(--dsw-alias-accent-primary));
+  background: var(--cc-color, var(--cc-accent));
 }
 
 .cc-label {
@@ -280,14 +330,14 @@
   font-size: 10px;
   padding: 0 5px;
   border-radius: 999px;
-  border: 1px solid var(--dsw-alias-border-neutral);
+  border: 1px solid var(--cc-line);
   color: var(--dsw-alias-label-secondary);
   white-space: nowrap;
 }
 
 .cc-badge[data-tone="warn"] {
-  border-color: #b42318;
-  color: #b42318;
+  border-color: var(--cc-danger);
+  color: var(--cc-danger);
 }
 
 .cc-badge[data-tone="muted"] {
@@ -306,7 +356,7 @@
   display: inline-block;
   height: 6px;
   border-radius: 3px;
-  background: var(--cc-color, var(--dsw-alias-accent-primary));
+  background: var(--cc-color, var(--cc-accent));
   min-width: 1px;
 }
 
@@ -328,7 +378,7 @@
   width: 100%;
   padding: 6px;
   border: 0;
-  border-bottom: 1px solid var(--dsw-alias-border-neutral);
+  border-bottom: 1px solid var(--cc-line);
   background: var(--dsw-alias-bg-layer-2);
   color: var(--dsw-alias-label-secondary);
   font-size: 11px;
@@ -367,12 +417,12 @@
   width: 36px;
   height: 3px;
   border-radius: 2px;
-  background: var(--dsw-alias-border-neutral);
+  background: var(--cc-line);
 }
 
 .cc-split:hover::after,
 .cc-split[data-dragging="true"]::after {
-  background: var(--dsw-alias-accent-primary);
+  background: var(--cc-accent);
 }
 
 .cc-dockslot {
@@ -392,7 +442,7 @@
 .cc-detail {
   flex: 1;
   min-height: 0;
-  border: 1px solid var(--dsw-alias-border-neutral);
+  border: 1px solid var(--cc-line);
   border-radius: 8px;
   padding: 8px;
   display: flex;
@@ -430,7 +480,7 @@
 .cc-tabs {
   display: flex;
   gap: 2px;
-  border-bottom: 1px solid var(--dsw-alias-border-neutral);
+  border-bottom: 1px solid var(--cc-line);
 }
 
 .cc-tab {
@@ -445,7 +495,7 @@
 
 .cc-tab[data-on="true"] {
   color: inherit;
-  border-bottom-color: var(--dsw-alias-accent-primary);
+  border-bottom-color: var(--cc-accent);
 }
 
 .cc-kv {
@@ -477,6 +527,31 @@
   overflow: auto;
 }
 
+/* ---------- 结果两栏（渲染结果在前，原始结果在后） ---------- */
+
+.cc-pairs {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cc-pair {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.cc-pairhead {
+  font-size: 11px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.cc-pair .cc-pre {
+  max-height: 24vh;
+}
+
 /* ---------- 状态文案 ---------- */
 
 .cc-note {
@@ -492,14 +567,16 @@
 }
 
 .cc-error {
-  color: #b42318;
+  color: var(--cc-danger);
   font-size: 11px;
 }
+
+/* ---------- 过期数据提示 ---------- */
 
 /* ---------- 详情弹层 ---------- */
 
 .cc-dialog {
-  border: 1px solid var(--dsw-alias-border-neutral);
+  border: 1px solid var(--cc-line);
   border-radius: 10px;
   padding: 0;
   max-width: min(920px, 92vw);
@@ -510,7 +587,7 @@
 }
 
 .cc-dialog::backdrop {
-  background: rgba(20, 20, 20, 0.35);
+  background: var(--cc-scrim);
 }
 
 .cc-dialoghead {
@@ -518,7 +595,7 @@
   align-items: center;
   gap: 8px;
   padding: 8px 10px;
-  border-bottom: 1px solid var(--dsw-alias-border-neutral);
+  border-bottom: 1px solid var(--cc-line);
 }
 
 .cc-dialogbody {

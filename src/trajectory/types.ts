@@ -51,6 +51,8 @@ export interface ContextItem {
   /** 结果部分的 token；调用类条目用于展示“结果占用”。 */
   resultTokens?: number;
   isError?: boolean;
+  /** 助手消息只有工具调用、没有正文：行按弱化样式渲染。 */
+  toolCallOnly?: boolean;
   /** 已发生压缩（replace）时列出被遮蔽的原文。 */
   shadowed?: ShadowedSegment[];
   /** 调用类条目：结果被替换后保存被遮蔽的那一段。 */
@@ -127,10 +129,12 @@ export interface DetailView {
   label: string;
   /** 参数原文（JSON 字符串或结构化文本），缺失时不展示。 */
   arguments?: string;
-  /** 仍可见的结果原文。 */
+  /** 仍可见的结果原文（渲染结果）。 */
   result?: string;
-  /** 被压缩掉的原文；只按需返回。 */
+  /** 被压缩掉的原文（渲染结果保留它读回的内容）；只按需返回。 */
   shadowed?: string;
+  /** 结果进入模型上下文前的原始形态：参数对象、结果内容块结构。 */
+  resultRaw?: string;
   /** 原始事件 JSON。 */
   raw?: string;
   /** 该条目命中的策略判定，便于不依赖列表也能解释。 */

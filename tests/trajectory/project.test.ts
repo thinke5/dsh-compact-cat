@@ -127,3 +127,43 @@ describe("上下文树投影", () => {
     expect(snapshot.stats.totalTokens).toBe(0);
   });
 });
+
+describe("只有工具调用的助手消息", () => {
+  const events: RawEvent[] = [
+    {
+      type: "assistant/message",
+      seq: 1,
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          role: "assistant",
+          content: [{ type: "tool-call", id: "call_x", name: "bash", arguments: "{}" }],
+        },
+      },
+    },
+    {
+      type: "assistant/message",
+      seq: 2,
+      data: {
+        turn: 1,
+        step: 1,
+        message: { role: "assistant", content: [{ type: "text", text: "先看一下目录" }] },
+      },
+    },
+  ];
+
+  it("没有正文时标注为仅工具调用，并打上弱化标记", () => {
+    const items = projectTrajectory(events).turns[0]?.items ?? [];
+    const only = items.find((item) => item.ref.seq === 1);
+    expect(only?.label).toBe("（仅工具调用）");
+    expect(only?.toolCallOnly).toBe(true);
+  });
+
+  it("有正文时仍显示正文，不打弱化标记", () => {
+    const items = projectTrajectory(events).turns[0]?.items ?? [];
+    const written = items.find((item) => item.ref.seq === 2);
+    expect(written?.label).toBe("先看一下目录");
+    expect(written?.toolCallOnly).toBeUndefined();
+  });
+});

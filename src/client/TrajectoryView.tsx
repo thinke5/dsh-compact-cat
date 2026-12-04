@@ -53,12 +53,17 @@ function barWidth(tokens: number, max: number): number {
   return Math.max(2, Math.round(scaled * BAR_MAX));
 }
 
-function colorOf(item: ContextItem): string {
-  if (item.kind === "call") return "var(--cc-color-call)";
-  if (item.kind === "sub") return "var(--cc-color-sub)";
-  if (item.kind === "inject") return "var(--cc-color-inject)";
-  if (item.kind === "user") return "var(--cc-color-user)";
-  return "var(--cc-color-assistant)";
+/**
+ * 条目配色由 CSS 按 `data-tint` 给出（`--cc-color`），不在组件里解析颜色：
+ * 内联 `background: var(...)` 一旦变量缺失，圆点和色条会整条消失且没有报错。
+ * 不复用 `data-tone`：那是徽标（已压缩 / 报错）自己的属性。
+ */
+type Tint = "user" | "inject" | "assistant" | "call" | "sub";
+
+function tintOf(item: ContextItem): Tint {
+  if (item.kind === "call" || item.kind === "sub" || item.kind === "inject" || item.kind === "user")
+    return item.kind;
+  return "assistant";
 }
 
 function badgeLabel(item: ContextItem, t: Translator): string[] {
@@ -121,6 +126,8 @@ function Row({ item, depth, max, selected, expanded, onToggle, onSelect, t }: Ro
       data-depth={depth}
       data-selected={selected ? "true" : "false"}
       data-hidden={item.visible ? "false" : "true"}
+      data-idle={item.toolCallOnly === true ? "true" : undefined}
+      data-tint={tintOf(item)}
       role="row"
       tabIndex={0}
       onClick={() => onSelect(item)}
@@ -143,7 +150,7 @@ function Row({ item, depth, max, selected, expanded, onToggle, onSelect, t }: Ro
         >
           {collapsible ? (expanded ? "▾" : "▸") : ""}
         </span>
-        <span className="cc-dot" style={{ background: colorOf(item) }} />
+        <span className="cc-dot" />
         {tagText(item) !== undefined ? <span className="cc-tag">{tagText(item)}</span> : null}
         <span className="cc-label" title={item.label}>
           {item.label}
@@ -151,10 +158,7 @@ function Row({ item, depth, max, selected, expanded, onToggle, onSelect, t }: Ro
         <Badges item={item} t={t} />
       </div>
       <div className="cc-barwrap" title={`${tokens} tok`}>
-        <span
-          className="cc-barvis"
-          style={{ width: `${barWidth(tokens, max)}px`, background: colorOf(item) }}
-        />
+        <span className="cc-barvis" style={{ width: `${barWidth(tokens, max)}px` }} />
         <span className="cc-num">{formatTokens(tokens)}</span>
       </div>
     </div>
@@ -281,10 +285,43 @@ function DetailBody({
           {detail.shadowed !== undefined ? (
             <div className="cc-note">{t("detail.shadowed")}</div>
           ) : null}
-          <pre className="cc-pre">{detail.shadowed ?? detail.result ?? t("detail.noResult")}</pre>
+          <ResultPair detail={detail} t={t} />
         </>
       ) : null}
     </>
+  );
+}
+
+/**
+ * 结果的两栏，与工具轨迹的“原始结果 / 渲染结果”一致，只是顺序相反：
+ * 渲染结果（模型实际读到的纯文本）在前，原始结果（进入上下文前的结构）在后。
+ * 两者都按文本渲染，绝不当作 HTML。
+ */
+function ResultPair({ detail, t }: { detail: DetailView; t: Translator }) {
+  const rendered = detail.result;
+  const raw = detail.resultRaw;
+  const hasRendered = rendered !== undefined && rendered.length > 0;
+  const hasRaw = raw !== undefined && raw.length > 0;
+  if (!hasRendered && !hasRaw) return <pre className="cc-pre">{t("detail.noResult")}</pre>;
+  return (
+    <div className="cc-pairs">
+      <section className="cc-pair" data-part="rendered">
+        <div className="cc-pairhead">{t("detail.rendered")}</div>
+        {hasRendered ? (
+          <pre className="cc-pre">{rendered}</pre>
+        ) : (
+          <div className="cc-note">{t("detail.noRender")}</div>
+        )}
+      </section>
+      <section className="cc-pair" data-part="raw">
+        <div className="cc-pairhead">{t("detail.rawResult")}</div>
+        {hasRaw ? (
+          <pre className="cc-pre">{raw}</pre>
+        ) : (
+          <div className="cc-note">{t("detail.noRawResult")}</div>
+        )}
+      </section>
+    </div>
   );
 }
 

@@ -351,7 +351,12 @@ function attachMessage(state: BuildState, event: RawEvent, turn: TurnState): voi
     });
     item.label = oneLine(text, 48) || item.label;
   } else {
-    item = makeItem(event, "assistant", oneLine(text, 48) || "助手输出", tokens);
+    // 只有工具调用、没有正文的助手消息不该被当成“助手输出”：它只是调用的载体。
+    const onlyCalls =
+      text.length === 0 && blocksOf(message).some((block) => block.type === "tool-call");
+    item = makeItem(event, "assistant", oneLine(text, 48) || "（仅工具调用）", tokens, {
+      toolCallOnly: onlyCalls || undefined,
+    });
   }
   if (event.type !== "system/message") turn.items.push(item);
 }
