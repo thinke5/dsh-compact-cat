@@ -223,15 +223,151 @@ describe("路由注册", () => {
     expect(denied).toBe(401);
   });
 
-  it("没有 webServer 时安静地什么都不做", () => {
-    const host: RouteHost = {};
-    expect(typeof installRoutes(host, store(), 20)).toBe("function");
+  it("没有 webServer 与 connection 时不向任何注册表注册路径，disposer 可调用", () => {
+    // 两个注册表都装上探针：只要 installRoutes 真的注册过路径，探针就会留下痕迹。
+    const registered: string[] = [];
+    const registry = {
+      register: (route: { path: string }) => {
+        registered.push(route.path);
+        return () => {
+          registered.splice(registered.indexOf(route.path), 1);
+        };
+      },
+    };
+    const dispose = installRoutes({}, store(), 20);
+    expect(typeof dispose).toBe("function");
+    expect(registered).toEqual([]);
+    expect(() => dispose()).not.toThrow();
+    expect(registered).toEqual([]);
+    // 反证：探针本身是有效的——真的注册时会留下路径。
+    const installed = installRoutes({ webServer: registry }, store(), 20);
+    expect(registered.sort()).toEqual([DETAIL_PATH, LIST_PATH].sort());
+    installed();
+    expect(registered).toEqual([]);
+  });
+
+  it("dispose 后注册表里不再有我们的路径", () => {
+    const registered = new Map<string, unknown>();
+    const registry = {
+      register: (route: { path: string }) => {
+        registered.set(route.path, route);
+        return () => {
+          registered.delete(route.path);
+        };
+      },
+    };
+    const dispose = installRoutes({ webServer: registry, connectionFetch: registry }, store(), 20);
+    expect([...registered.keys()].sort()).toEqual([DETAIL_PATH, LIST_PATH].sort());
+    dispose();
+    expect([...registered.keys()]).toEqual([]);
+  });
+
+  it("handler 收到绝对形式的 url 或 requestRejection 抛错时回 500 且不抛", async () => {
+    const registered: { path: string; handler: (req: unknown, res: unknown) => Promise<void> }[] =
+      [];
+    const call = async (host: RouteHost, req: unknown): Promise<number> => {
+      installRoutes(
+        {
+          webServer: {
+            register: (route) => {
+              registered.push(route as never);
+              return () => {};
+            },
+          },
+          ...host,
+        },
+        store(),
+        20,
+      );
+      const handler = registered[registered.length - 1]!.handler;
+      return await new Promise<number>((resolve, reject) => {
+        let status = 0;
+        try {
+          void handler(req, {
+            writeHead: (code: number) => {
+              status = code;
+            },
+            end: () => resolve(status),
+          });
+        } catch (error) {
+          reject(error);
+        }
+      });
+    };
+    // 绝对形式的 req.url：new Request 拼接会得到非法 URL。
+    expect(
+      await call({}, { method: "GET", url: "http://evil/x", headers: { host: "localhost:1" } }),
+    ).toBe(500);
+    // 宿主鉴权自己抛错：同样不能让请求挂起。
+    expect(
+      await call(
+        {
+          connection: {
+            requestRejection: () => {
+              throw new Error("rejection blew up");
+            },
+          },
+        },
+        { method: "GET", url: `${LIST_PATH}?session=s1`, headers: { host: "localhost:1" } },
+      ),
+    ).toBe(500);
+  });
+
+  it("fetch 路径同样过围栏：非回环 Host 与跨站 Origin 一律 403", async () => {
+    const registered: { path: string; fetch(request: Request): Promise<Response> }[] = [];
+    installRoutes(
+      {
+        connectionFetch: {
+          register: (route) => {
+            registered.push(route as never);
+            return () => {};
+          },
+        },
+      },
+      store(),
+      20,
+    );
+    const route = registered.find((item) => item.path === LIST_PATH)!;
+    const denied = async (init: RequestInit): Promise<number> =>
+      (await route.fetch(new Request(`http://localhost${LIST_PATH}?session=s1`, init))).status;
+    // 浏览器禁止改 Host，所以用 url 里的 authority 表达非回环 Host。
+    const evilHost = await route.fetch(
+      new Request(`http://evil.example${LIST_PATH}?session=s1`, { headers: { host: "evil.example" } }),
+    );
+    expect(evilHost.status).toBe(403);
+    expect(await denied({ method: "POST" })).toBe(405);
+    expect(await denied({ headers: { origin: "https://evil" } })).toBe(403);
+    expect(await denied({ headers: { "sec-fetch-site": "cross-site" } })).toBe(403);
+    expect(await denied({})).toBe(200);
+  });
+
+  it("非法整数参数按未提供处理（不做宽松解析）", async () => {
+    const route = createRoutes(store(), 20)[0]!;
+    const turns = async (query: string): Promise<number> =>
+      (
+        (await route
+          .answer(new Request(`http://localhost${LIST_PATH}?session=s1${query}`))
+          .json()) as { turns: unknown[] }
+      ).turns.length;
+    // 默认 20 轮：全部 3 轮都返回；turns=1 只回 1 轮。
+    expect(await turns("")).toBe(3);
+    expect(await turns("&turns=1")).toBe(1);
+    // turns=12abc 必须退回默认值，不能被 parseInt 解析成 12。
+    expect(await turns("&turns=12abc")).toBe(3);
+    const detail = createRoutes(store(), 20)[1]!;
+    for (const seq of ["12abc", "1.5", "-1", "", " "]) {
+      expect(
+        detail.answer(
+          new Request(`http://localhost${DETAIL_PATH}?session=s1&seq=${encodeURIComponent(seq)}`),
+        ).status,
+      ).toBe(400);
+    }
   });
 
   it("取数抛错时返回 500，并把原因写进诊断通道", async () => {
     const { setTraceSink } = await import("../../src/host/routes.js");
     const lines: string[] = [];
-    setTraceSink((message) => {
+    const restore = setTraceSink((message) => {
       lines.push(message);
     });
     try {
@@ -248,7 +384,8 @@ describe("路由注册", () => {
       // 只回 internal 而不留线索，会让现场只能看到“500”两个词。
       expect(lines.join("\n")).toContain("projection blew up");
     } finally {
-      setTraceSink(() => {});
+      // 还原到原来的通道，避免污染并行用例。
+      restore();
     }
   });
 });

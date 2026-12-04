@@ -2,7 +2,8 @@
  * 只读 HTTP 路由：`/api/compact-cat/trajectory` 返回上下文树，`/api/compact-cat/detail` 返回单条原文。
  *
  * 鉴权：不另起一套登录。宿主有 connection 服务时用它的信任校验（`requestRejection`）；
- * 没有时退回同等口径的围栏——只允许 GET/HEAD，且请求的 Origin 必须与本服务同源。
+ * 没有时退回同等口径的围栏——只允许 GET/HEAD、Host 必须是回环、Origin 必须同源、
+ * 拒绝浏览器标记的跨站请求。两条注册面（webServer 与 connection.fetch）共用同一套围栏。
  * 两条路由都不修改任何会话状态。
  */
 import type { Store } from "./store.js";
@@ -18,8 +19,9 @@ export interface RouteHost {
   /** koa 风格的 HTTP 服务；注册返回清理函数。 */
   webServer?: { register(route: WebRoute): () => void };
   /**
-   * 宿主连接服务提供的精确 Fetch 路由（`/api/**` 由它独占）：
-   * 鉴权由连接服务完成，到达这里的请求一定是已认证的 owner。
+   * 宿主连接服务提供的精确 Fetch 路由（`/api/**` 由它独占）。
+   * 到达这里的请求已经过连接服务鉴权，但诊断日志里带会话 id，
+   * 所以仍然要过围栏里与鉴权无关的那部分（只读方法、回环 Host、同源 Origin）。
    */
   connectionFetch?: { register(route: FetchRoute): () => unknown };
   /**
@@ -54,6 +56,35 @@ interface NodeResponse {
   end(body?: string): void;
 }
 
+/** 诊断写入通道：由入口注入（写 DSH 目录下的 diag.log）。 */
+export let traceSink: ((message: string) => void) | undefined;
+
+/**
+ * 替换诊断写入通道，返回还原函数。
+ *
+ * 模块级全局只能有一个通道，所以测试用完必须还原，否则会污染并行用例。
+ */
+export function setTraceSink(sink: ((message: string) => void) | undefined): () => void {
+  const previous = traceSink;
+  traceSink = sink;
+  return () => {
+    traceSink = previous;
+  };
+}
+
+function trace(message: string): void {
+  try {
+    traceSink?.(message);
+  } catch {
+    // 诊断写入失败不影响主流程。
+  }
+}
+
+/** 往当前诊断通道写一条消息（其它模块共用同一个通道，不另起一套）。 */
+export function writeTrace(message: string): void {
+  trace(message);
+}
+
 function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -61,57 +92,97 @@ function json(status: number, body: unknown): Response {
   });
 }
 
-function header(request: NodeRequest, name: string): string | undefined {
-  const value = request.headers[name];
-  return typeof value === "string" ? value : undefined;
-}
-
-function hostOf(request: NodeRequest): string | undefined {
-  return header(request, "host");
-}
-
 const LOOPBACK = /^(127\.\d{1,3}\.\d{1,3}\.\d{1,3}|localhost|\[::1\])(:\d+)?$/i;
 
+/**
+ * 围栏的输入：webServer 给的是 Node 风格请求，connection.fetch 给的是 `Request`。
+ * 统一成「方法 + 小写头 + 原始 url」后再判定，两条注册面走同一套规则。
+ */
+interface FenceInput {
+  method?: string;
+  headers: Record<string, string | undefined>;
+  url?: string;
+}
+
+function toFenceInput(request: NodeRequest | Request): FenceInput {
+  if (typeof (request as Request).headers?.forEach === "function") {
+    const headers: Record<string, string | undefined> = {};
+    (request as Request).headers.forEach((value, key) => {
+      headers[key.toLowerCase()] = value;
+    });
+    return { method: (request as Request).method, headers, url: (request as Request).url };
+  }
+  const node = request as NodeRequest;
+  const headers: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(node.headers ?? {})) {
+    if (typeof value === "string") headers[key.toLowerCase()] = value;
+  }
+  return { method: node.method, headers, url: node.url };
+}
+
+/** Host 头缺失时（Fetch 请求不保证带 Host）退回 url 里的 authority。 */
+function hostOf(input: FenceInput): string | undefined {
+  const value = input.headers["host"];
+  if (value !== undefined) return value;
+  if (input.url === undefined) return undefined;
+  try {
+    return new URL(input.url).host;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Host 必须是回环地址：防 DNS rebinding，只允许本机页面读取。 */
-function loopbackHost(request: NodeRequest): boolean {
-  const value = hostOf(request);
+function loopbackHost(input: FenceInput): boolean {
+  const value = hostOf(input);
   return value !== undefined && LOOPBACK.test(value);
 }
 
 /** 同源判断：Origin 的协议与 Host 必须和请求自身的 Host 一致。 */
-function sameOrigin(request: NodeRequest): boolean {
-  const origin = header(request, "origin");
+function sameOrigin(input: FenceInput): boolean {
+  const origin = input.headers["origin"];
   if (origin === undefined) return true;
-  const value = hostOf(request);
+  const value = hostOf(input);
   return value !== undefined && (origin === `http://${value}` || origin === `https://${value}`);
 }
 
 /**
  * 围栏：只读方法、回环 Host、同源 Origin，拒绝浏览器标记的跨站请求。
  * 宿主有 connection 服务时，它才是浏览器登录 cookie 的权威：认证失败就拒绝。
+ *
+ * 返回拒绝状态码；`undefined` 表示放行。判定本身可能抛错（`requestRejection` 抛错），
+ * 由调用方负责兜底成 500。
  */
-function fence(request: NodeRequest, host: RouteHost): number | undefined {
-  if (request.method !== "GET" && request.method !== "HEAD") return 405;
-  if (!loopbackHost(request)) return 403;
-  if (header(request, "sec-fetch-site") === "cross-site") return 403;
-  if (!sameOrigin(request)) return 403;
+function fence(request: NodeRequest | Request, host: RouteHost): number | undefined {
+  const input = toFenceInput(request);
+  if (input.method !== "GET" && input.method !== "HEAD") return 405;
+  if (!loopbackHost(input)) return 403;
+  if (input.headers["sec-fetch-site"] === "cross-site") return 403;
+  if (!sameOrigin(input)) return 403;
   const connection = host.connection;
   if (typeof connection?.requestRejection === "function") {
-    const rejection = connection.requestRejection.call(connection, request);
+    const rejection = connection.requestRejection.call(connection, request as NodeRequest);
     if (rejection !== undefined) return rejection;
   }
   return undefined;
 }
 
-function sessionOf(request: Request): string | undefined {
-  const value = new URL(request.url).searchParams.get("session");
+/** 严格非负整数解析：`12abc` 这类宽松解析必须按“未提供”处理。 */
+function integerParam(url: URL, name: string): number | undefined {
+  const raw = url.searchParams.get(name);
+  if (raw === null || !/^\d+$/.test(raw)) return undefined;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) ? parsed : undefined;
+}
+
+function sessionOf(url: URL): string | undefined {
+  const value = url.searchParams.get("session");
   return value !== null && value.length > 0 ? value : undefined;
 }
 
-function recentTurnsOf(request: Request, fallback: number): number {
-  const raw = new URL(request.url).searchParams.get("turns");
-  const parsed = raw === null ? Number.NaN : Number.parseInt(raw, 10);
-  if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
+function recentTurnsOf(url: URL, fallback: number): number {
+  const parsed = integerParam(url, "turns");
+  if (parsed === undefined || parsed <= 0) return fallback;
   return Math.min(parsed, 500);
 }
 
@@ -125,7 +196,7 @@ function guarded<T>(label: string, read: () => T): T | undefined {
   try {
     return read();
   } catch (error) {
-    traceSink?.(`${label} 失败：${error instanceof Error ? error.message : String(error)}`);
+    trace(`${label} 失败：${error instanceof Error ? error.message : String(error)}`);
     return undefined;
   }
 }
@@ -138,9 +209,10 @@ export function createRoutes(
     {
       path: LIST_PATH,
       answer(request) {
-        const sessionId = sessionOf(request);
+        const url = new URL(request.url);
+        const sessionId = sessionOf(url);
         if (sessionId === undefined) return json(400, { error: "missing session" });
-        const turns = recentTurnsOf(request, recentTurns);
+        const turns = recentTurnsOf(url, recentTurns);
         if (!store.has(sessionId)) return json(404, { error: "session not found" });
         const snapshot = guarded(`轨迹投影 session=${sessionId} turns=${turns}`, () =>
           store.snapshot(sessionId, turns),
@@ -153,9 +225,9 @@ export function createRoutes(
       path: DETAIL_PATH,
       answer(request) {
         const url = new URL(request.url);
-        const sessionId = sessionOf(request);
-        const seq = Number.parseInt(url.searchParams.get("seq") ?? "", 10);
-        if (sessionId === undefined || !Number.isFinite(seq) || seq < 0) {
+        const sessionId = sessionOf(url);
+        const seq = integerParam(url, "seq");
+        if (sessionId === undefined || seq === undefined) {
           return json(400, { error: "missing session or seq" });
         }
         const sub = url.searchParams.get("sub");
@@ -174,24 +246,28 @@ export function createRoutes(
 /** 把一条路由包装成 webServer 的处理函数：先过围栏，再写回 Fetch 响应。 */
 function handlerOf(
   host: RouteHost,
-  route: { answer(request: Request): Response },
+  route: { path: string; answer(request: Request): Response },
 ): WebRoute["handler"] {
   return (req, res) => {
-    const request = new Request(`http://${hostOf(req) ?? "localhost"}${req.url ?? "/"}`, {
-      method: req.method === "HEAD" ? "HEAD" : "GET",
-      headers: Object.fromEntries(
-        Object.entries(req.headers).flatMap(([key, value]) =>
-          typeof value === "string" ? [[key, value]] : [],
-        ),
-      ),
-    });
-    const rejection = fence(req, host);
     let response: Response;
     try {
+      // URL 构造与围栏判定都可能抛错（绝对形式的 req.url、非法 Host 字符、
+      // requestRejection 自身抛错）。它们必须在同一个 try 里，否则异常逃出 handler，
+      // 请求会一直挂起没有响应。
+      const request = new Request(`http://${hostOf(toFenceInput(req)) ?? "localhost"}${req.url ?? "/"}`, {
+        method: req.method === "HEAD" ? "HEAD" : "GET",
+        headers: Object.fromEntries(
+          Object.entries(req.headers).flatMap(([key, value]) =>
+            typeof value === "string" ? [[key, value]] : [],
+          ),
+        ),
+      });
+      const rejection = fence(req, host);
       response =
         rejection === undefined ? route.answer(request) : json(rejection, { error: "rejected" });
-    } catch {
+    } catch (error) {
       // 读会话失败不能挂起请求：返回 500，错误细节留给日志。
+      trace(`请求处理失败 ${route.path}：${error instanceof Error ? error.message : String(error)}`);
       response = json(500, { error: "internal" });
     }
     const headers: Record<string, string> = {};
@@ -218,29 +294,6 @@ function handlerOf(
  * 会被直接命中；`webServer` 上的同名路径虽然也注册了，但会被连接服务的 `/api` 前缀
  * 抢先接手，只能作为非 Web 组合（例如 headless）的兜底。
  */
-/** 诊断写入通道：由入口注入（写 DSH 目录下的 diag.log）。 */
-export let traceSink: ((message: string) => void) | undefined;
-
-export function setTraceSink(sink: (message: string) => void): void {
-  traceSink = sink;
-}
-
-/**
- * 从 webServer 的路由表回查一条路径：宿主把表放在私有字段里，这里只读探测。
- * 返回 `hit`/`miss`/`unreadable`，用于确认注册是否落在真正分发请求的那个实例上。
- */
-export function probeRoute(server: any, path: string): string {
-  try {
-    const exact = server?.exact;
-    if (exact instanceof Map) return exact.has(path) ? "hit" : "miss";
-    const prefix = server?.prefixes;
-    if (prefix instanceof Map) return prefix.has(path) ? "hit(prefix)" : "miss";
-  } catch {
-    // 落到下面返回不可读。
-  }
-  return "unreadable";
-}
-
 export function installRoutes(
   host: RouteHost,
   store: Store,
@@ -255,16 +308,18 @@ export function installRoutes(
     `[compact-cat] 注册入口 fetch=${typeof fetchRegistry?.register} webServer=${typeof host.webServer?.register}`,
   );
   // 插件自己的落盘日志也跟着记一份：宿主的 logger 在图形启动里看不到。
-  const trace = (message: string): void => {
-    try {
-      traceSink?.(message);
-    } catch {
-      // 诊断写入失败不影响注册。
-    }
-  };
   trace(
     `注册入口 fetch=${typeof fetchRegistry?.register} webServer=${typeof host.webServer?.register}`,
   );
+  // 连接服务在场但没有信任校验：属于“以为是宿主鉴权、其实没人鉴权”，必须明确报出来。
+  if (
+    host.connection !== undefined &&
+    typeof host.connection.requestRejection !== "function"
+  ) {
+    const message = "[compact-cat] connection 服务缺少 requestRejection：请求只过围栏，没有宿主鉴权";
+    logger?.warn?.(message);
+    trace(message);
+  }
   if (fetchRegistry !== undefined && typeof fetchRegistry.register === "function") {
     for (const route of all) {
       try {
@@ -272,7 +327,18 @@ export function installRoutes(
           path: route.path,
           methods: ["GET", "HEAD"],
           requestBody: "none",
-          fetch: async (request) => route.answer(request),
+          fetch: async (request) => {
+            try {
+              const rejection = fence(request, host);
+              if (rejection !== undefined) return json(rejection, { error: "rejected" });
+              return route.answer(request);
+            } catch (error) {
+              trace(
+                `fetch 路由处理失败 ${route.path}：${error instanceof Error ? error.message : String(error)}`,
+              );
+              return json(500, { error: "internal" });
+            }
+          },
         });
         disposers.push(() => void dispose());
         logger?.info?.(`[compact-cat] fetch 路由已注册 ${route.path}`);
@@ -304,7 +370,9 @@ export function installRoutes(
 }
 
 function disposeAll(disposers: (() => void)[]): void {
-  for (const dispose of disposers) {
+  // 幂等：热重载时我们主动卸一次，宿主生命周期结束时可能还会再调一次。
+  const pending = disposers.splice(0, disposers.length);
+  for (const dispose of pending) {
     try {
       dispose();
     } catch {
