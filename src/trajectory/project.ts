@@ -91,6 +91,11 @@ function replacedSeqs(events: readonly RawEvent[]): Set<number> {
   return targets;
 }
 
+/** 一次压缩的归并键：同一区间的计量事件与随后的 replace 属于同一次压缩。 */
+function shadowKey(range: { start: number; end: number }): string {
+  return `${range.start}-${range.end}`;
+}
+
 /** 一段被压缩区间的原始 token；用来让“本轮新增”与“累计可见”对账。 */
 function rangeTokens(
   events: readonly RawEvent[],
@@ -100,7 +105,7 @@ function rangeTokens(
   let total = 0;
   for (const event of events) {
     if (event.seq < range.start || event.seq > range.end) continue;
-    total += tokensOf(event, meter).input + tokensOf(event, meter).output;
+    total += tokensOf(event, meter).input;
   }
   return total;
 }
@@ -156,7 +161,7 @@ function metaOf(events: readonly RawEvent[]): TrajectorySnapshot["session"] {
 
 function tokensOf(event: RawEvent, meter: ProjectOptions["meter"]): TokenCount {
   const measured = meter?.get(event.seq);
-  if (measured !== undefined) return { input: measured, output: 0 };
+  if (measured !== undefined) return { input: measured };
   const message = messageOf(event);
   const text = textOf(message);
   const calls = blocksOf(message).filter((block) => block.type === "tool-call");
@@ -164,11 +169,7 @@ function tokensOf(event: RawEvent, meter: ProjectOptions["meter"]): TokenCount {
     (sum, block) => sum + estimateToolCall(block.name ?? "", block.arguments ?? ""),
     0,
   );
-  return { input: callTokens + (text.length > 0 ? estimateMessage(text) : 0), output: 0 };
-}
-
-function sum(tokens: TokenCount): number {
-  return tokens.input + tokens.output;
+  return { input: callTokens + (text.length > 0 ? estimateMessage(text) : 0) };
 }
 
 /** 一个工件在树上的定位：它属于哪个调用、哪个子调用。 */
@@ -260,8 +261,8 @@ interface BuildState {
   compactions: number;
   calls_count: number;
   subs_count: number;
-  /** 刚记过计量的那个区间：紧随其后的 replace 不再重复计压缩次数。 */
-  pendingShadow: Set<number>;
+  /** 已计过的压缩区间：同一区间的计量事件与 replace 只算一次。 */
+  countedShadows: Set<string>;
 }
 
 function ensureTurn(state: BuildState, turn: number): TurnState {
@@ -324,7 +325,7 @@ function attachMessage(state: BuildState, event: RawEvent, turn: TurnState): voi
   let item: ContextItem;
   if (event.type === "tool/result" && placement.callId !== undefined) {
     if (parent) {
-      parent.item.resultTokens = sum(tokens);
+      parent.item.resultTokens = tokens.input;
       parent.item.isError = message?.isError === true;
       // 结果被替换只影响结果本身；调用条目仍可见，详情里单独标出结果已压缩。
       if (state.replaced.has(event.seq)) {
@@ -433,28 +434,24 @@ function collectEvent(state: BuildState, event: RawEvent, currentTurn: number): 
     if (turn.firstStep === undefined && typeof step === "number") turn.firstStep = step;
     return turnNumber;
   }
-  if (isReplace(event)) {
-    // 跟在同一区间计量事件后面的 replace 已经计过；其余 replace 各自计一次。
-    if (state.pendingShadow.has(event.seq)) {
-      state.pendingShadow.delete(event.seq);
-    } else {
-      state.compactions += 1;
-    }
+  if (isReplace(event) || isCompaction(event)) {
     const range = shadowRangeOf(event);
-    const turn = range === undefined ? undefined : state.turns.get(turnNumber);
-    if (range !== undefined && turn !== undefined)
-      turn.removed += rangeTokens(state.events, state.meter, range);
+    if (range !== undefined) {
+      // 按区间归并：宿主先写计量事件、再写同区间的 replace，这是同一次压缩，
+      // 只计一次数、只扣一次 token。按事件 seq 去重永远命中不了（两条事件 seq 不同）。
+      const key = shadowKey(range);
+      if (!state.countedShadows.has(key)) {
+        state.countedShadows.add(key);
+        state.compactions += 1;
+        const turn = ensureTurn(state, turnNumber);
+        turn.removed += rangeTokens(state.events, state.meter, range);
+      }
+    }
     // 压缩摘要本身是模型可见的一条消息，继续往下挂到树上。
     if (!isCompaction(event)) return turnNumber;
-  } else if (isCompaction(event)) {
-    state.compactions += 1;
-    const range = shadowRangeOf(event);
-    const turn = range === undefined ? undefined : state.turns.get(turnNumber);
-    if (range !== undefined && turn !== undefined)
-      turn.removed += rangeTokens(state.events, state.meter, range);
-    if (range !== undefined) state.pendingShadow.add(event.seq);
   }
-  if (!SURFACE_TYPES.has(event.type) || turnNumber === 0) return undefined;
+  if (!SURFACE_TYPES.has(event.type)) return undefined;
+  // 轮次编号可能从 0 开始：0 是合法轮次，不能当"还没进任何轮次"丢弃。
   const turn = ensureTurn(state, turnNumber);
   attachEvent(state, event, turn);
   return turnNumber;
@@ -490,7 +487,7 @@ function summarizeTurns(state: BuildState, systemTokens: number): TurnNode[] {
     const turn = state.turns.get(number);
     if (!turn) continue;
     const items = decideAll(turn.items);
-    const grew = items.reduce((total, item) => total + sum(item.tokens) + sumResults(item), 0);
+    const grew = items.reduce((total, item) => total + item.tokens.input + sumResults(item), 0);
     const openTokens = running;
     const node: TurnNode = {
       turn: turn.turn,
@@ -511,7 +508,7 @@ function summarizeTurns(state: BuildState, systemTokens: number): TurnNode[] {
 function sumResults(item: ContextItem): number {
   const own = item.resultTokens ?? 0;
   return (
-    own + item.children.reduce((total, child) => total + sum(child.tokens) + sumResults(child), 0)
+    own + item.children.reduce((total, child) => total + child.tokens.input + sumResults(child), 0)
   );
 }
 
@@ -524,20 +521,20 @@ function decideAll(items: ContextItem[]): ContextItem[] {
   return items.map(visit);
 }
 
-/** 统计一期“未覆盖”的候选：所有 defer 判定。 */
+/**
+ * 统计一期“未覆盖”的候选：所有 defer 判定。
+ *
+ * 判定直接读条目上已挂的 `policy`（`decideAll` 挂的），不再重新调 `decide()`：
+ * 一旦判定变成有状态或有代价，列表显示与统计就会分叉。
+ */
 function deferStat(items: readonly ContextItem[]): TrajectorySnapshot["defer"] {
   const byTool = new Map<string, { count: number; tokens: number }>();
   let count = 0;
   let tokens = 0;
   const visit = (item: ContextItem): void => {
-    if (item.kind !== "call" && item.kind !== "sub") {
-      for (const child of item.children) visit(child);
-      return;
-    }
-    const { decision } = decide();
-    if (decision.action === "defer") {
+    if (item.policy?.decision.action === "defer") {
       const tool = item.tool ?? item.kind;
-      const amount = sum(item.tokens) + (item.resultTokens ?? 0);
+      const amount = item.tokens.input + (item.resultTokens ?? 0);
       count += 1;
       tokens += amount;
       const row = byTool.get(tool) ?? { count: 0, tokens: 0 };
@@ -577,12 +574,13 @@ export function projectTrajectory(
     compactions: 0,
     calls_count: 0,
     subs_count: 0,
-    pendingShadow: new Set(),
+    countedShadows: new Set(),
   };
   collect(state);
   const system: SystemCost = {
-    tokens:
-      firstStepTokens(events, options.meter) + firstStepDeveloperTokens(events, options.meter),
+    // 只含系统提示词。首轮的 developer/message（工具增量等）仍作为条目挂在树上，
+    // 所以不能再算进底噪：两处都算会让首轮 closeTokens 与 totalTokens 系统性高估。
+    tokens: firstStepTokens(events, options.meter),
     tools: toolsOf(events),
   };
   const { visible, earlier } = windowTurns(
@@ -590,6 +588,7 @@ export function projectTrajectory(
     options.recentTurns,
   );
   const items = visible.flatMap((turn) => turn.items);
+  const flat = items.flatMap((item) => [item, ...item.children]);
   return {
     session: metaOf(events),
     system,
@@ -597,10 +596,12 @@ export function projectTrajectory(
     turnCount: visible.length,
     earlierTurns: earlier,
     compactions: state.compactions,
+    // 统计口径统一为"已加载窗口"：calls/subs 也只算窗口内的，
+    // 否则 turns=1 时会出现 calls 是全会话、items 只有最后一轮的自相矛盾。
     stats: {
-      calls: state.calls_count,
-      subs: state.subs_count,
-      items: items.length + items.reduce((total, item) => total + item.children.length, 0),
+      calls: flat.filter((item) => item.kind === "call").length,
+      subs: flat.filter((item) => item.kind === "sub").length,
+      items: flat.length,
       totalTokens: visible.at(-1)?.closeTokens ?? system.tokens,
     },
     defer: deferStat(items),
@@ -615,25 +616,6 @@ function firstStepTokens(events: readonly RawEvent[], meter: ProjectOptions["met
     return tokensOf(event, meter).input;
   }
   return 0;
-}
-
-/** 第 1 个 step 内、首条用户消息之前的 developer/message（工具增量等）也属于系统底噪。 */
-function firstStepDeveloperTokens(
-  events: readonly RawEvent[],
-  meter: ProjectOptions["meter"],
-): number {
-  let tokens = 0;
-  let turned = false;
-  for (const event of events) {
-    if (event.type === "turn/start") {
-      if (turned) break;
-      turned = true;
-      continue;
-    }
-    if (event.type === "user/message") break;
-    if (event.type === "developer/message") tokens += tokensOf(event, meter).input;
-  }
-  return tokens;
 }
 
 export { blocksOf, estimateText };

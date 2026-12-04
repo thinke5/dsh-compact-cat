@@ -128,8 +128,148 @@ describe("上下文树投影", () => {
   });
 });
 
-describe("只有工具调用的助手消息", () => {
+describe("压缩计数与遮蔽区间", () => {
+  const call = (events: RawEvent[]): RawEvent => events.find((e) => e.type === "tool/call")!;
+  const result = (events: RawEvent[]): RawEvent =>
+    events.find((e) => e.type === "tool/result" && e.seq > call(events).seq)!;
+
+  /** 宿主先写计量事件、再写一条同区间的 replace：这是最常见的一组。 */
+  function pair(events: RawEvent[]): RawEvent[] {
+    const from = call(events).seq;
+    const to = result(events).seq;
+    return [
+      ...events,
+      {
+        type: "compaction/summary",
+        seq: 9500,
+        data: {
+          turn: 1,
+          shadowedRange: { start: from, end: to },
+          message: { role: "user", content: [{ type: "text", text: "旧内容摘录" }] },
+        },
+      } as unknown as RawEvent,
+      {
+        type: "tool/result",
+        seq: 9501,
+        data: { turn: 1, message: { role: "tool", content: [{ type: "text", text: "替身" }] } },
+        surfaceOp: { op: "replace", startSeq: from, endSeq: to },
+      } as unknown as RawEvent,
+    ];
+  }
+
+  it("同一区间的计量事件与 replace 只算一次压缩，也只扣一次 token", () => {
+    const events = loadFixture();
+    const only = projectTrajectory([...events, pair(events)[events.length]!]);
+    const both = projectTrajectory(pair(events));
+    expect(both.compactions).toBe(1);
+    expect(both.turns[0]!.closeTokens).toBe(only.turns[0]!.closeTokens);
+  });
+
+  it("旧数据把区间写在 compaction 自己的 surfaceOp 上时，遮蔽仍然生效", () => {
+    const events = loadFixture();
+    const from = call(events).seq;
+    const to = result(events).seq;
+    const legacy = {
+      type: "compaction/prune",
+      seq: 9600,
+      data: { turn: 1, message: { role: "user", content: [{ type: "text", text: "摘录" }] } },
+      surfaceOp: { op: "replace", startSeq: from, endSeq: to },
+    } as unknown as RawEvent;
+    const snapshot = projectTrajectory([...events, legacy]);
+    const items = snapshot.turns.flatMap((turn) => turn.items);
+    expect(items.find((item) => item.ref.seq === from)?.visible).toBe(false);
+    expect(snapshot.compactions).toBe(1);
+  });
+
+  it("畸形区间不遮蔽任何东西，也不拖死投影", () => {
+    const events = loadFixture();
+    const target = call(events).seq;
+    const evil = [
+      // 跨度大到足以拖死进程，但有界：实现未校验时会跑很久后失败，而不是直接 OOM。
+      { startSeq: 1, endSeq: 2_000_000 },
+      { startSeq: 50, endSeq: 10 },
+      { startSeq: String(target), endSeq: String(target + 5) },
+      { startSeq: Number.NaN, endSeq: target },
+      { startSeq: target, endSeq: Number.POSITIVE_INFINITY },
+    ].map(
+      (surfaceOp, index) =>
+        ({
+          type: "tool/result",
+          seq: 9700 + index,
+          data: { turn: 1, message: { role: "tool", content: [{ type: "text", text: "x" }] } },
+          surfaceOp: { op: "replace", ...surfaceOp },
+        }) as unknown as RawEvent,
+    );
+    const snapshot = projectTrajectory([...events, ...evil]);
+    const items = snapshot.turns.flatMap((turn) => turn.items);
+    expect(items.find((item) => item.ref.seq === target)?.visible).toBe(true);
+    expect(snapshot.compactions).toBe(0);
+  });
+});
+
+describe("系统底噪与轮次起点", () => {
   const events: RawEvent[] = [
+    { type: "turn/start", seq: 1, data: { turn: 1 } },
+    { type: "step/start", seq: 2, data: { turn: 1, step: 1 } },
+    {
+      type: "system/message",
+      seq: 3,
+      data: { turn: 1, message: { role: "system", content: [{ type: "text", text: "SYS" }] } },
+    },
+    {
+      type: "developer/message",
+      seq: 4,
+      data: { turn: 1, message: { role: "developer", content: [{ type: "text", text: "DEV" }] } },
+    },
+    {
+      type: "user/message",
+      seq: 5,
+      data: { turn: 1, message: { role: "user", content: [{ type: "text", text: "hi" }] } },
+    },
+  ];
+
+  it("首轮 developer 消息只计一次：既进底噪就不再进本轮新增", () => {
+    const snapshot = projectTrajectory(events);
+    const turn = snapshot.turns[0]!;
+    const listed = turn.items.reduce((total, item) => total + item.tokens.input, 0);
+    // 底噪只有系统提示词；developer 消息作为条目出现在本轮新增里。
+    expect(snapshot.system.tokens).toBe(9);
+    expect(turn.items.some((item) => item.tool !== undefined || item.kind === "inject")).toBe(true);
+    expect(turn.closeTokens).toBe(snapshot.system.tokens + listed);
+  });
+
+  it("轮次编号从 0 开始时树不为空", () => {
+    const zero = events.map((event) => ({
+      ...event,
+      data: { ...event.data, turn: 0 },
+    })) as RawEvent[];
+    const snapshot = projectTrajectory(zero);
+    expect(snapshot.turns.map((turn) => turn.turn)).toEqual([0]);
+    expect(snapshot.turns[0]!.items.length).toBeGreaterThan(0);
+  });
+});
+
+describe("统计口径", () => {
+  it("工具调用与子调用只算已加载窗口内的", () => {
+    const snapshot = projectTrajectory(loadFixture(), { recentTurns: 1 });
+    const flat = snapshot.turns.flatMap((turn) => turn.items).flatMap((item) => [item, ...item.children]);
+    expect(snapshot.stats.calls).toBe(flat.filter((item) => item.kind === "call").length);
+    expect(snapshot.stats.subs).toBe(flat.filter((item) => item.kind === "sub").length);
+    expect(snapshot.stats.calls).toBeLessThan(11);
+  });
+
+  it("defer 统计读条目上已挂的判定，与列表显示同源", () => {
+    const snapshot = projectTrajectory(loadFixture());
+    const flat = snapshot.turns
+      .flatMap((turn) => turn.items)
+      .flatMap((item) => [item, ...item.children]);
+    const candidates = flat.filter((item) => item.kind === "call" || item.kind === "sub");
+    expect(candidates.every((item) => item.policy?.decision.action === "defer")).toBe(true);
+    expect(snapshot.defer.count).toBe(candidates.length);
+  });
+});
+
+describe("只有工具调用的助手消息", () => {  const events: RawEvent[] = [
     {
       type: "assistant/message",
       seq: 1,

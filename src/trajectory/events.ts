@@ -7,6 +7,9 @@ export interface RawEvent {
   seq: number;
   time?: number;
   data?: Record<string, unknown>;
+  /** 宿主的 surface 操作：裸字符串，或带目标区间的对象。 */
+  surfaceOp?: SurfaceOp;
+  sourceEventSeqs?: number[];
 }
 
 export interface ContentBlock {
@@ -74,7 +77,24 @@ export function replaceRange(event: RawEvent): { start: number; end: number } | 
   const op = surfaceOf(event).surfaceOp;
   if (typeof op !== "object" || op === null || op.op !== "replace") return undefined;
   if (op.startSeq === undefined) return undefined;
-  return { start: op.startSeq, end: op.endSeq ?? op.startSeq };
+  return normalizeRange(op.startSeq, op.endSeq ?? op.startSeq);
+}
+
+/**
+ * 遮蔽区间的统一出口：必须是有限整数、`start <= end`、且跨度有界。
+ *
+ * 会话 jsonl 是磁盘上的外部数据，`endSeq` 写成 `1e15` 或字符串时，
+ * 下游按区间逐 seq 展开会长时间占满 CPU 与内存。所以非法区间一律按"没有区间"
+ * 处理，不让一条畸形事件把整条轨迹接口拖死。
+ */
+const MAX_RANGE_SPAN = 100_000;
+
+function normalizeRange(start: unknown, end: unknown): { start: number; end: number } | undefined {
+  if (typeof start !== "number" || typeof end !== "number") return undefined;
+  if (!Number.isInteger(start) || !Number.isInteger(end)) return undefined;
+  if (start < 0 || end < start) return undefined;
+  if (end - start > MAX_RANGE_SPAN) return undefined;
+  return { start, end };
 }
 
 /** 压缩计量事件：shadowedRange 是它的数据字段，不在 surfaceOp 上。 */
@@ -83,14 +103,16 @@ export const COMPACTION_EVENTS = ["compaction/summary", "compaction/prune"] as c
 /**
  * 一次压缩遮蔽了哪一段：宿主优先写 `compaction/summary|prune` 的 `shadowedRange`，
  * 只有旧数据才把区间写在 replace 事件自己的 surfaceOp 上。
+ *
+ * 两种写法都要认：计量事件缺 `shadowedRange` 时回退到它自己的 `surfaceOp`，
+ * 否则旧数据里的整段遮蔽会凭空消失。
  */
 export function shadowRangeOf(event: RawEvent): { start: number; end: number } | undefined {
   if ((COMPACTION_EVENTS as readonly string[]).includes(event.type)) {
     const range = data(event).shadowedRange as { start?: unknown; end?: unknown } | undefined;
-    if (typeof range?.start === "number" && typeof range.end === "number") {
-      return { start: range.start, end: range.end };
-    }
-    return undefined;
+    const normalized = range === undefined ? undefined : normalizeRange(range.start, range.end);
+    // 计量事件没有 shadowedRange 时回退 surfaceOp（见上）。
+    return normalized ?? replaceRange(event);
   }
   return replaceRange(event);
 }
@@ -101,8 +123,7 @@ export function isCompaction(event: RawEvent): boolean {
 }
 
 export function surfaceOf(event: RawEvent): SurfaceFields {
-  const value = event as RawEvent & SurfaceFields;
-  return { surfaceOp: value.surfaceOp, sourceEventSeqs: value.sourceEventSeqs };
+  return { surfaceOp: event.surfaceOp, sourceEventSeqs: event.sourceEventSeqs };
 }
 
 export function isReplace(event: RawEvent): boolean {
