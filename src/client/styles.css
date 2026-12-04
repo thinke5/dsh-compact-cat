@@ -254,10 +254,24 @@ body[data-ds-dark-theme] .cc-root {
   background: var(--dsw-alias-bg-layer-3);
 }
 
+/*
+ * 轮次行可点击开合：底色固定是 layer-2，通用 `.cc-row:hover` 与它同特异性且写在前面，
+ * 会被它压掉，所以 hover 必须单独声明一档更深的底色（layer-3），否则鼠标移上去没有反应。
+ */
 .cc-row[data-kind="turn"] {
   font-weight: 600;
   background: var(--dsw-alias-bg-layer-2);
-  cursor: default;
+  cursor: pointer;
+  transition: background-color 0.12s;
+}
+
+.cc-row[data-kind="turn"]:hover,
+.cc-row[data-kind="turn"]:focus-visible {
+  background: var(--dsw-alias-bg-layer-3);
+}
+
+.cc-row[data-kind="turn"]:hover .cc-label {
+  color: var(--cc-accent);
 }
 
 .cc-row[data-kind="carry"] {
