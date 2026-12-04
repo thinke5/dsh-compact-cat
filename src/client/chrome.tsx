@@ -3,7 +3,7 @@
  *
  * 图标用内联 SVG（`currentColor`，跟随宿主的文本色），不引入图标依赖。
  */
-import { useCallback, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 
 /**
@@ -30,6 +30,9 @@ const PATHS = {
 } as const;
 
 export type IconName = keyof typeof PATHS;
+
+/** 图标名清单：供测试断言没有多余图标。 */
+export const ICON_NAMES = Object.keys(PATHS) as IconName[];
 
 export function Icon({ name, size = 14 }: { name: IconName; size?: number }): ReactNode {
   return (
@@ -62,6 +65,25 @@ export function Icon({ name, size = 14 }: { name: IconName; size?: number }): Re
 export const DOCK_MIN = 120;
 export const DOCK_DEFAULT = 260;
 
+/** 详情区高度上限：窗口高度的七成，且不低于下限。 */
+export function dockCeiling(innerHeight: number): number {
+  return Math.max(DOCK_MIN, Math.round(innerHeight * 0.7));
+}
+
+/** 拖拽后的详情区高度：往上拖（dy 为负）详情变高，夹在上下限之间。 */
+export function dockHeightAt(startHeight: number, startY: number, clientY: number, innerHeight: number): number {
+  const next = startHeight - (clientY - startY);
+  return Math.min(dockCeiling(innerHeight), Math.max(DOCK_MIN, next));
+}
+
+/** 当前视口高度；没有 DOM（node 测试）时退回一个合理值。 */
+export function viewportHeight(): number {
+  return typeof window === "undefined" ? 800 : window.innerHeight;
+}
+
+/** 拖拽中挂在 window 上的事件名：卸载时必须成对摘掉，含 pointercancel。 */
+export const DRAG_EVENTS = ["pointermove", "pointerup", "pointercancel"] as const;
+
 /** 列表与详情之间的拖拽分隔线：上下拖动改详情区高度，双击复位。 */
 export function SplitHandle({
   height,
@@ -74,22 +96,24 @@ export function SplitHandle({
 }): ReactNode {
   const start = useRef<{ y: number; height: number } | undefined>(undefined);
   const [dragging, setDragging] = useState(false);
-  const move = useCallback(
-    (event: PointerEvent) => {
+  // 监听器跟着 dragging 走：拖拽中卸载时 effect 的清理会摘掉，不会泄漏到 window。
+  useEffect(() => {
+    if (!dragging) return;
+    const move = (event: PointerEvent): void => {
       if (start.current === undefined) return;
-      // 往上拖（dy 为负）详情变高。
-      const next = start.current.height - (event.clientY - start.current.y);
-      const ceiling = Math.max(DOCK_MIN, Math.round(window.innerHeight * 0.7));
-      onResize(Math.min(ceiling, Math.max(DOCK_MIN, next)));
-    },
-    [onResize],
-  );
-  const stop = useCallback(() => {
-    start.current = undefined;
-    setDragging(false);
-    window.removeEventListener("pointermove", move);
-    window.removeEventListener("pointerup", stop);
-  }, [move]);
+      onResize(dockHeightAt(start.current.height, start.current.y, event.clientY, window.innerHeight));
+    };
+    const stop = (): void => {
+      start.current = undefined;
+      setDragging(false);
+    };
+    window.addEventListener("pointermove", move);
+    for (const name of ["pointerup", "pointercancel"] as const) window.addEventListener(name, stop);
+    return () => {
+      window.removeEventListener("pointermove", move);
+      for (const name of ["pointerup", "pointercancel"] as const) window.removeEventListener(name, stop);
+    };
+  }, [dragging, onResize]);
   return (
     <div
       className="cc-split"
@@ -98,13 +122,23 @@ export function SplitHandle({
       aria-orientation="horizontal"
       aria-label={label}
       aria-valuenow={height}
+      aria-valuemin={DOCK_MIN}
+      aria-valuemax={dockCeiling(viewportHeight())}
+      tabIndex={0}
       onDoubleClick={() => onResize(DOCK_DEFAULT)}
+      onKeyDown={(event) => {
+        if (event.key === "ArrowUp") {
+          event.preventDefault();
+          onResize(dockHeightAt(height, 0, -20, viewportHeight()));
+        } else if (event.key === "ArrowDown") {
+          event.preventDefault();
+          onResize(dockHeightAt(height, 0, 20, viewportHeight()));
+        }
+      }}
       onPointerDown={(event) => {
         event.preventDefault();
         start.current = { y: event.clientY, height };
         setDragging(true);
-        window.addEventListener("pointermove", move);
-        window.addEventListener("pointerup", stop);
       }}
     />
   );

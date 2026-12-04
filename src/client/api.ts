@@ -1,14 +1,20 @@
 /**
- * 浏览器侧取数：定时轮询 host 的只读路由，并把会话增量交给调用方。
- * 只 GET；不写任何状态。
+ * 浏览器侧取数：轮询 host 的只读路由。
+ * 只 GET；不写任何状态。返回值一律过 `parse.ts` 的运行时校验，不直接 `as` 成领域类型。
  */
 import type { DetailView, TrajectorySnapshot } from "../trajectory/types.js";
+import { parseDetail, parseSnapshot } from "./parse.js";
 
 export const LIST_PATH = "/api/compact-cat/trajectory";
 export const DETAIL_PATH = "/api/compact-cat/detail";
 
 export interface FetchLike {
   (input: string, init?: { signal?: AbortSignal; cache?: RequestCache }): Promise<Response>;
+}
+
+/** `response.json()` 的结果只当 `unknown` 用。 */
+async function readJson(response: Response): Promise<unknown> {
+  return (await response.json()) as unknown;
 }
 
 export async function fetchSnapshot(
@@ -25,7 +31,7 @@ export async function fetchSnapshot(
     signal,
   });
   if (!response.ok) throw new Error(`trajectory ${response.status}`);
-  return (await response.json()) as TrajectorySnapshot;
+  return parseSnapshot(await readJson(response));
 }
 
 export async function fetchDetail(
@@ -42,5 +48,5 @@ export async function fetchDetail(
     signal,
   });
   if (!response.ok) throw new Error(`detail ${response.status}`);
-  return (await response.json()) as DetailView;
+  return parseDetail(await readJson(response));
 }

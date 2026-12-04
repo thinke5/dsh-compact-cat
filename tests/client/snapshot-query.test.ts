@@ -11,7 +11,23 @@ function recorder(): { urls: string[]; fetchImpl: (input: string) => Promise<Res
     urls,
     fetchImpl: (input: string) => {
       urls.push(input);
-      return Promise.resolve(new Response("{}", { status: 200 }));
+      // 返回值必须过运行时校验：给一份最小合法快照。
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            session: { id: "s1", title: "" },
+            system: { tokens: 0, tools: [] },
+            turns: [],
+            turnCount: 0,
+            earlierTurns: 0,
+            compactions: 0,
+            stats: { calls: 0, subs: 0, items: 0, totalTokens: 0 },
+            defer: { count: 0, tokens: 0, byTool: [] },
+            measurement: "estimate",
+          }),
+          { status: 200 },
+        ),
+      );
     },
   };
 }
@@ -27,5 +43,11 @@ describe("快照取数的轮数参数", () => {
     const { urls, fetchImpl } = recorder();
     await fetchSnapshot(fetchImpl, "s1", 40);
     expect(new URL(urls[0] ?? "", "http://localhost").searchParams.get("turns")).toBe("40");
+  });
+
+  it("服务端返回缺字段时抛带字段名的错误，而不是把 undefined 当成数据", async () => {
+    const broken = (): Promise<Response> =>
+      Promise.resolve(new Response(JSON.stringify({ turns: [] }), { status: 200 }));
+    await expect(fetchSnapshot(broken, "s1", 0)).rejects.toThrow(/session/);
   });
 });

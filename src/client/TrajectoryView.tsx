@@ -2,6 +2,9 @@
  * 压缩轨迹侧栏视图。
  * 只读：轮询 host 的只读路由拿到上下文树，展开某一行时才按 seq 取原文。
  * 原文一律按文本渲染（pre / 纯文本节点），不当作 HTML。
+ *
+ * 组件只做薄绑定：条长口径、拍平、配色、tag、轮询与翻页、文案选择都在
+ * `items.ts` / `poll.ts` / `i18n.ts` / `parse.ts` 里，由 node 测试直接断言。
  */
 import { Component, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ComponentType, ReactNode } from "react";
@@ -9,9 +12,21 @@ import type { ContextItem, DetailView, TrajectorySnapshot } from "../trajectory/
 import { fetchDetail, fetchSnapshot } from "./api.js";
 import { DOCK_DEFAULT, Icon, SplitHandle } from "./chrome.js";
 import { detailHead } from "./detail-label.js";
+import { isEmptyPair, resultPairOf, type ResultSection } from "./result-pair.js";
+import { DETAIL_MEASURE_KEY, currentLang, measureKey, translatorFor } from "./i18n.js";
+import { barWidth, flattenItems, itemTokens, maxItemTokens, tagText, tintOf } from "./items.js";
+import {
+  PAGE,
+  POLL_INTERVAL,
+  REQUEST_TIMEOUT,
+  backoffDelay,
+  nextTurnsParam,
+  shouldFetch,
+  timeoutSignal,
+} from "./poll.js";
 import { defaultOpenTurns, reconcileOpenTurns } from "./turn-state.js";
 import { LoadEarlier, TurnBlock, formatTokens } from "./turns.js";
-import { en, zh, type LocaleKey } from "./locales.js";
+import { en, type LocaleKey } from "./locales.js";
 // 样式是独立 CSS 文件，`?inline` 取回原文；`vp pack` 不认 `?raw`，用途等价。
 import styles from "./styles.css?inline";
 
@@ -31,59 +46,27 @@ export interface ViewProps {
 
 type Translator = (key: LocaleKey) => string;
 
-/** 每次翻页追加的轮数。 */
-const PAGE = 20;
 /** 默认展开的轮数：只有最新一轮展开，前面几轮仍逐条列出，但各自收起。 */
 const DEFAULT_OPEN_TURNS = 1;
 
-/** 界面语言跟随宿主 <html lang>；未匹配到中文时用英文。 */
-function translator(): Translator {
-  const lang = typeof document === "undefined" ? "zh" : document.documentElement.lang;
-  const dict = lang.toLowerCase().startsWith("zh") ? zh : en;
-  return (key) => (dict as Record<string, string>)[key] ?? key;
-}
-
-/** 条长上限（px）。 */
-const BAR_MAX = 52;
-
-/** 条长按对数刻度：一条 10k 的结和一条 10 的注入在同一屏上都看得见。 */
-function barWidth(tokens: number, max: number): number {
-  if (tokens <= 0) return 1;
-  const scaled = Math.log10(tokens + 1) / Math.log10(Math.max(max, 10) + 1);
-  return Math.max(2, Math.round(scaled * BAR_MAX));
-}
+/** 样式只按 id 注入一次：侧栏与主栏可能同时挂两个面板实例。 */
+const STYLE_ID = "compact-cat-styles";
 
 /**
- * 条目配色由 CSS 按 `data-tint` 给出（`--cc-color`），不在组件里解析颜色：
- * 内联 `background: var(...)` 一旦变量缺失，圆点和色条会整条消失且没有报错。
- * 不复用 `data-tone`：那是徽标（已压缩 / 报错）自己的属性。
+ * 注入面板样式。每个面板实例各注入一份 `<style>` 会让样式节点随面板开关反复增减，
+ * 这里按 id 去重：已存在就复用。
  */
-type Tint = "user" | "inject" | "assistant" | "call" | "sub";
-
-function tintOf(item: ContextItem): Tint {
-  if (item.kind === "call" || item.kind === "sub" || item.kind === "inject" || item.kind === "user")
-    return item.kind;
-  return "assistant";
-}
-
-function badgeLabel(item: ContextItem, t: Translator): string[] {
-  if (item.children.length > 0) return [`${item.children.length} ${t("badge.children")}`];
-  if (item.ref.seq >= 0) return [];
-  return [];
-}
-
-/**
- * 行首 tag 的文本：注入类显示注入名（agent-instructions 等），
- * 工具调用与子调用显示工具名（bash / read …）。没有就不显示。
- */
-function tagText(item: ContextItem): string | undefined {
-  if (item.kind === "inject" || item.kind === "call" || item.kind === "sub") return item.tool;
-  return undefined;
+function ensureStyle(): void {
+  if (typeof document === "undefined") return;
+  if (document.getElementById(STYLE_ID) !== null) return;
+  const node = document.createElement("style");
+  node.id = STYLE_ID;
+  node.textContent = styles;
+  document.head.append(node);
 }
 
 /** 可见性、报错、子调用数的徽标。 */
 function Badges({ item, t }: { item: ContextItem; t: Translator }) {
-  const badges = badgeLabel(item, t);
   return (
     <>
       {!item.visible ? (
@@ -96,11 +79,9 @@ function Badges({ item, t }: { item: ContextItem; t: Translator }) {
           {t("badge.error")}
         </span>
       ) : null}
-      {badges.map((text) => (
-        <span key={text} className="cc-badge">
-          {text}
-        </span>
-      ))}
+      {item.children.length > 0 ? (
+        <span className="cc-badge">{`${item.children.length} ${t("badge.children")}`}</span>
+      ) : null}
     </>
   );
 }
@@ -118,7 +99,9 @@ interface RowProps {
 
 function Row({ item, depth, max, selected, expanded, onToggle, onSelect, t }: RowProps) {
   const collapsible = item.children.length > 0;
-  const tokens = item.tokens.input + item.tokens.output + (item.resultTokens ?? 0);
+  // 分子分母共用 `itemTokens`：行内数字与条长归一化必须是同一个口径。
+  const tokens = itemTokens(item);
+  const tag = tagText(item);
   return (
     <div
       className="cc-row"
@@ -129,20 +112,39 @@ function Row({ item, depth, max, selected, expanded, onToggle, onSelect, t }: Ro
       data-idle={item.toolCallOnly === true ? "true" : undefined}
       data-tint={tintOf(item)}
       role="row"
+      aria-expanded={collapsible ? expanded : undefined}
       tabIndex={0}
       onClick={() => onSelect(item)}
       onKeyDown={(event) => {
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
           onSelect(item);
+        } else if (collapsible && event.key === "ArrowRight" && !expanded) {
+          event.preventDefault();
+          onToggle(item.id);
+        } else if (collapsible && event.key === "ArrowLeft" && expanded) {
+          event.preventDefault();
+          onToggle(item.id);
         }
       }}
     >
       <div className="cc-main">
         <span
           className="cc-caret"
+          // 展开/收起是独立操作：点它不选中这一行。
+          role={collapsible ? "button" : undefined}
+          tabIndex={collapsible ? 0 : undefined}
+          aria-label={collapsible ? (expanded ? t("toolbar.collapse") : t("toolbar.expand")) : undefined}
           onClick={(event) => {
             if (collapsible) {
+              event.stopPropagation();
+              onToggle(item.id);
+            }
+          }}
+          onKeyDown={(event) => {
+            if (!collapsible) return;
+            if (event.key === "Enter" || event.key === " ") {
+              event.preventDefault();
               event.stopPropagation();
               onToggle(item.id);
             }
@@ -151,7 +153,7 @@ function Row({ item, depth, max, selected, expanded, onToggle, onSelect, t }: Ro
           {collapsible ? (expanded ? "▾" : "▸") : ""}
         </span>
         <span className="cc-dot" />
-        {tagText(item) !== undefined ? <span className="cc-tag">{tagText(item)}</span> : null}
+        {tag !== undefined ? <span className="cc-tag">{tag}</span> : null}
         <span className="cc-label" title={item.label}>
           {item.label}
         </span>
@@ -176,6 +178,7 @@ interface ItemProps {
   onSelect: (item: ContextItem) => void;
 }
 
+/** 递归渲染：子调用可能还有子调用，只展一层会把更深层悄悄丢掉。 */
 function TurnItem({ item, depth, t, expandedIds, selectedId, max, onToggle, onSelect }: ItemProps) {
   const expanded = expandedIds.has(item.id);
   return (
@@ -192,16 +195,16 @@ function TurnItem({ item, depth, t, expandedIds, selectedId, max, onToggle, onSe
       />
       {expanded
         ? item.children.map((child) => (
-            <Row
+            <TurnItem
               key={child.id}
               item={child}
               depth={depth + 1}
+              t={t}
+              expandedIds={expandedIds}
+              selectedId={selectedId}
               max={max}
-              selected={selectedId === child.id}
-              expanded={false}
               onToggle={onToggle}
               onSelect={onSelect}
-              t={t}
             />
           ))
         : null}
@@ -217,6 +220,8 @@ function Stats({ snapshot, t }: { snapshot: TrajectorySnapshot; t: Translator })
     [formatTokens(snapshot.stats.totalTokens), t("stats.tokens")],
     [String(snapshot.compactions), t("stats.compactions")],
     [`${snapshot.defer.count} · ${formatTokens(snapshot.defer.tokens)}`, t("stats.defer")],
+    // token 口径必须写明：宿主计量与字符估算不能混着读。
+    [t(measureKey(snapshot.measurement)), t("detail.measure")],
   ];
   return (
     <div className="cc-stats">
@@ -273,7 +278,11 @@ function DetailBody({
               : `${item.policy.policy} · ${item.policy.decision.action} · ${item.policy.decision.reason}`}
           </dd>
           <dt>{t("detail.tokens")}</dt>
-          <dd>{`${detail.tokens.input + detail.tokens.output}`}</dd>
+          <dd>
+            {`${detail.tokens.input}`}
+            {/* 详情 token 恒为字符估算（trajectory/detail.ts 不走宿主 meter），必须可见。 */}
+            <span className="cc-note">{` · ${t(DETAIL_MEASURE_KEY)}`}</span>
+          </dd>
         </dl>
       ) : null}
       {tab === "args" ? (
@@ -293,39 +302,38 @@ function DetailBody({
 }
 
 /**
- * 结果的两栏，与工具轨迹的“原始结果 / 渲染结果”一致，只是顺序相反：
- * 渲染结果（模型实际读到的纯文本）在前，原始结果（进入上下文前的结构）在后。
+ * 结果的两栏：顺序与取舍来自纯函数 `resultPairOf`。
  * 两者都按文本渲染，绝不当作 HTML。
  */
 function ResultPair({ detail, t }: { detail: DetailView; t: Translator }) {
-  const rendered = detail.result;
-  const raw = detail.resultRaw;
-  const hasRendered = rendered !== undefined && rendered.length > 0;
-  const hasRaw = raw !== undefined && raw.length > 0;
-  if (!hasRendered && !hasRaw) return <pre className="cc-pre">{t("detail.noResult")}</pre>;
+  const pair = resultPairOf(detail);
+  if (isEmptyPair(pair)) return <pre className="cc-pre">{t("detail.noResult")}</pre>;
+  const labels: Record<ResultSection["part"], [LocaleKey, LocaleKey]> = {
+    rendered: ["detail.rendered", "detail.noRender"],
+    raw: ["detail.rawResult", "detail.noRawResult"],
+  };
   return (
     <div className="cc-pairs">
-      <section className="cc-pair" data-part="rendered">
-        <div className="cc-pairhead">{t("detail.rendered")}</div>
-        {hasRendered ? (
-          <pre className="cc-pre">{rendered}</pre>
-        ) : (
-          <div className="cc-note">{t("detail.noRender")}</div>
-        )}
-      </section>
-      <section className="cc-pair" data-part="raw">
-        <div className="cc-pairhead">{t("detail.rawResult")}</div>
-        {hasRaw ? (
-          <pre className="cc-pre">{raw}</pre>
-        ) : (
-          <div className="cc-note">{t("detail.noRawResult")}</div>
-        )}
-      </section>
+      {pair.map((section) => (
+        <section key={section.part} className="cc-pair" data-part={section.part}>
+          <div className="cc-pairhead">{t(labels[section.part][0])}</div>
+          {section.missing ? (
+            <div className="cc-note">{t(labels[section.part][1])}</div>
+          ) : (
+            <pre className="cc-pre">{section.text}</pre>
+          )}
+        </section>
+      ))}
     </div>
   );
 }
 
-/** 详情区：高度由外面的分隔线决定，内部撑满滚动。 */
+/**
+ * 详情区：高度由外面的分隔线决定，内部撑满滚动。
+ *
+ * 整块用 `key={item.id}` 重建（见调用处），所以这里不需要在 effect 里清空旧详情：
+ * 换条目时组件整体换新，不会多画一帧旧内容。
+ */
 function DetailDock({
   sessionId,
   item,
@@ -342,16 +350,24 @@ function DetailDock({
   const seq = item.ref.seq;
   const sub = item.ref.subCallId;
   useEffect(() => {
-    setDetail(undefined);
-    setFailed(false);
-    if (seq === undefined) return;
     const controller = new AbortController();
-    fetchDetail((input, init) => fetch(input, init), sessionId, seq, sub, controller.signal)
-      .then((value) => setDetail(value))
+    const handle = timeoutSignal(controller.signal, REQUEST_TIMEOUT);
+    fetchDetail((input, init) => fetch(input, init), sessionId, seq, sub, handle.signal)
+      .then((value) => {
+        // 过期响应不能覆盖新状态：卸载 / 换条目后这个 promise 仍可能落地。
+        if (controller.signal.aborted) return;
+        setDetail(value);
+      })
       .catch(() => {
-        if (!controller.signal.aborted) setFailed(true);
-      });
-    return () => controller.abort();
+        // 超时也算失败；只有外层中止（卸载 / 换条目）才静默。
+        if (controller.signal.aborted) return;
+        setFailed(true);
+      })
+      .finally(() => handle.dispose());
+    return () => {
+      controller.abort();
+      handle.dispose();
+    };
   }, [sessionId, seq, sub]);
   return (
     <div className="cc-dock">
@@ -385,38 +401,50 @@ function DetailDock({
 /**
  * 取数：轮询宿主只读路由。
  *
- * `turns` 是本面板“再加几轮”的偏移量，0 表示走宿主配置的默认窗口。
+ * - `turns` 是本面板显式下发的窗口，0 表示走宿主配置的默认窗口；
+ * - `nonce` 变化即重新取数（重试按钮靠它，ref 递增不会让 effect 重跑）；
+ * - 每次请求都带超时，否则挂起的请求让 `finally` 永不执行、轮询彻底停摆；
+ * - 失败按连续次数退避；成功后失败计数清零。
  */
 function useTrajectory(sessionId: string | undefined, visible: boolean) {
   const [snapshot, setSnapshot] = useState<TrajectorySnapshot | undefined>();
   // 保存失败原因（状态码或网络错误），面板据此给出可读的诊断。
   const [error, setError] = useState<string | undefined>();
   const [turns, setTurns] = useState(0);
-  const reload = useRef(0);
+  // 重试计数：必须是有 state 的依赖，`ref.current` 变化不会触发重渲染。
+  const [nonce, setNonce] = useState(0);
   useEffect(() => {
-    if (sessionId === undefined) {
-      setSnapshot(undefined);
-      return;
-    }
-    // 侧栏收起或 tab 不可见时不轮询，重新可见时立即补一次。
-    if (!visible) return;
+    if (!shouldFetch(sessionId, visible)) return;
+    const session = sessionId as string;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let failures = 0;
+    const schedule = (delay: number): void => {
+      timer = setTimeout(() => void tick(), delay);
+    };
     const tick = async (): Promise<void> => {
+      const handle = timeoutSignal(controller.signal, REQUEST_TIMEOUT);
       try {
         const next = await fetchSnapshot(
           (input, init) => fetch(input, init),
-          sessionId,
-          turns === 0 ? 0 : PAGE + turns,
-          controller.signal,
+          session,
+          turns,
+          handle.signal,
         );
+        // 外层已中止（卸载 / 换会话）：这是过期响应，不能覆盖新状态。
         if (controller.signal.aborted) return;
         setSnapshot(next);
         setError(undefined);
+        failures = 0;
+        schedule(POLL_INTERVAL);
       } catch (reason) {
-        if (!controller.signal.aborted) setError((reason as Error)?.message ?? "unknown");
+        // 只有外层中止才彻底停；超时按一次失败处理，否则轮询会被挂起的请求拖死。
+        if (controller.signal.aborted) return;
+        failures += 1;
+        setError(handle.timedOut() ? "timeout" : ((reason as Error)?.message ?? "unknown"));
+        schedule(backoffDelay(failures));
       } finally {
-        if (!controller.signal.aborted) timer = setTimeout(() => void tick(), 2000);
+        handle.dispose();
       }
     };
     void tick();
@@ -424,17 +452,24 @@ function useTrajectory(sessionId: string | undefined, visible: boolean) {
       controller.abort();
       if (timer !== undefined) clearTimeout(timer);
     };
-  }, [sessionId, turns, visible, reload.current]);
-  return { snapshot, error, turns, setTurns, reload: () => (reload.current += 1) };
+  }, [sessionId, turns, visible, nonce]);
+  const reload = useCallback(() => setNonce((value) => value + 1), []);
+  return { snapshot, error, turns, setTurns, reload };
 }
 
-/** 一直拿不到数据时提示用户：通常是浏览器没拿到宿主的认证 cookie。 */
-function SlowNotice({ t }: { t: Translator }) {
+/**
+ * 一直拿不到数据时提示用户：通常是浏览器没拿到宿主的认证 cookie。
+ *
+ * 面板不可见时不计时：不可见时根本不会发请求，8 秒后弹“可能没有登录凭据”是在误导。
+ */
+function SlowNotice({ t, visible }: { t: Translator; visible: boolean }) {
   const [slow, setSlow] = useState(false);
   useEffect(() => {
+    setSlow(false);
+    if (!visible) return;
     const timer = setTimeout(() => setSlow(true), 8000);
     return () => clearTimeout(timer);
-  }, []);
+  }, [visible]);
   return slow ? <div className="cc-note">{t("state.errorHint")}</div> : null;
 }
 
@@ -480,46 +515,23 @@ export function TabErrorBoundary(props: BoundaryProps): ReactNode {
 }
 
 export function TrajectoryView({ sessionId, openTab, visible = true }: ViewProps) {
-  const t = useMemo(translator, []);
+  // 语言只在首帧取一次：宿主不提供可订阅的语言变化事件，换语言要刷新面板才生效。
+  const t = useMemo(() => translatorFor(currentLang()), []);
+  useEffect(ensureStyle, []);
   // 轮数 0 表示宿主配置的默认窗口；翻页在 useTrajectory 里换算成追加量。
-  const { snapshot, error, setTurns, reload } = useTrajectory(sessionId, visible);
+  const { snapshot, error, turns, setTurns, reload } = useTrajectory(sessionId, visible);
   // 展开的轮次集合：在里面就展开。默认只有最新一轮，见下面的对账 effect。
   const [openTurns, setOpenTurns] = useState<ReadonlySet<number>>(new Set());
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(new Set());
   const [selected, setSelected] = useState<ContextItem | undefined>();
   const [dock, setDock] = useState(DOCK_DEFAULT);
-  const dialog = useRef<HTMLDialogElement | null>(null);
-  const [dialogDetail, setDialogDetail] = useState<DetailView | undefined>();
-  useEffect(() => {
-    setDialogDetail(undefined);
-    if (selected === undefined || sessionId === undefined) return;
-    const controller = new AbortController();
-    fetchDetail(
-      (input, init) => fetch(input, init),
-      sessionId,
-      selected.ref.seq,
-      selected.ref.subCallId,
-      controller.signal,
-    )
-      .then((value) => setDialogDetail(value))
-      .catch(() => undefined);
-    return () => controller.abort();
-  }, [selected, sessionId]);
 
   const loaded = useMemo(() => snapshot?.turns ?? [], [snapshot]);
-  const allItems = useMemo(() => {
-    const items: ContextItem[] = [];
-    for (const turn of loaded) {
-      for (const item of turn.items) {
-        items.push(item, ...item.children);
-      }
-    }
-    return items;
-  }, [loaded]);
-  const max = useMemo(
-    () => Math.max(10, ...allItems.map((item) => item.tokens.input + (item.resultTokens ?? 0))),
-    [allItems],
+  const allItems = useMemo(
+    () => flattenItems(loaded.flatMap((turn) => turn.items)),
+    [loaded],
   );
+  const max = useMemo(() => maxItemTokens(allItems), [allItems]);
 
   // 默认展开最新的 DEFAULT_OPEN_TURNS 轮；对账规则见 `turn-state.ts`。
   // 快照到达后按“新轮次用默认规则、已见轮次保留用户选择”算一次完整结果再写入，
@@ -529,13 +541,13 @@ export function TrajectoryView({ sessionId, openTab, visible = true }: ViewProps
   const openTurnsRef = useRef<ReadonlySet<number>>(openTurns);
   openTurnsRef.current = openTurns;
   useEffect(() => {
-    const turns = loaded.map((turn) => turn.turn);
-    if (turns.length === 0) return;
-    const key = turns.join(",");
+    const turnIds = loaded.map((turn) => turn.turn);
+    if (turnIds.length === 0) return;
+    const key = turnIds.join(",");
     // 同一批轮次只对账一次：effect 重跑（严格模式）时不能再把用户的选择冲掉。
     if (key === seenKey.current) return;
-    const next = reconcileOpenTurns(turns, seen.current, openTurnsRef.current, DEFAULT_OPEN_TURNS);
-    seen.current = new Set(turns);
+    const next = reconcileOpenTurns(turnIds, seen.current, openTurnsRef.current, DEFAULT_OPEN_TURNS);
+    seen.current = new Set(turnIds);
     seenKey.current = key;
     setOpenTurns(next);
   }, [loaded]);
@@ -558,10 +570,9 @@ export function TrajectoryView({ sessionId, openTab, visible = true }: ViewProps
   }, []);
   const select = useCallback((item: ContextItem) => setSelected(item), []);
 
-  if (sessionId === undefined) {
+  if (sessionId === undefined || sessionId.length === 0) {
     return (
       <div className="cc-root" data-density="compact">
-        <style>{styles}</style>
         <div className="cc-empty">
           <div>{t("empty.hint")}</div>
           {openTab !== undefined ? (
@@ -606,10 +617,17 @@ export function TrajectoryView({ sessionId, openTab, visible = true }: ViewProps
       onSelect={select}
     />
   );
+  // 翻页：不小于「已加载轮数 + 一页」，宿主默认窗口更大时列表也不会变短。
+  const loadEarlier = (): void =>
+    setTurns(nextTurnsParam(snapshot?.turnCount ?? loaded.length, turns, PAGE));
   return (
     <div className="cc-root" data-density="compact">
-      <style>{styles}</style>
       {snapshot !== undefined ? <Stats snapshot={snapshot} t={t} /> : null}
+      {snapshot !== undefined && error !== undefined ? (
+        <div className="cc-note cc-stale" role="status">
+          {`${t("state.stale")} · ${error}`}
+        </div>
+      ) : null}
       <div className="cc-tool">
         {/* 折叠按钮是列表卡片的顶栏，不是独立浮块：与首行轮次同宽、同底色，图标靠左。 */}
         <div className="cc-list" role="table" aria-label={t("tab.title")}>
@@ -626,7 +644,11 @@ export function TrajectoryView({ sessionId, openTab, visible = true }: ViewProps
               <Icon name={allCollapsed ? "collapse" : "expand"} size={17} />
             </button>
           </div>
-          {error !== undefined && snapshot === undefined ? (
+          {!visible ? (
+            <div className="cc-empty">
+              <div>{t("state.paused")}</div>
+            </div>
+          ) : error !== undefined && snapshot === undefined ? (
             <div className="cc-empty">
               <div className="cc-error">{`${t("state.error")} · ${error}`}</div>
               <div className="cc-note">{t("state.errorHint")}</div>
@@ -637,7 +659,7 @@ export function TrajectoryView({ sessionId, openTab, visible = true }: ViewProps
           ) : snapshot === undefined ? (
             <div className="cc-empty">
               <div>{t("state.loading")}</div>
-              <SlowNotice t={t} />
+              <SlowNotice t={t} visible={visible} />
             </div>
           ) : loaded.length === 0 ? (
             <div className="cc-empty">
@@ -649,7 +671,7 @@ export function TrajectoryView({ sessionId, openTab, visible = true }: ViewProps
               {snapshot.earlierTurns > 0 ? (
                 <LoadEarlier
                   label={`${t("load.older")} · ${t("load.more")} ${PAGE} ${t("load.turns")}`}
-                  onClick={() => setTurns((value) => value + PAGE)}
+                  onClick={loadEarlier}
                 />
               ) : null}
               {loaded.map((turn) => (
@@ -673,7 +695,9 @@ export function TrajectoryView({ sessionId, openTab, visible = true }: ViewProps
           <>
             <SplitHandle height={dock} onResize={setDock} label={t("split.resize")} />
             <div className="cc-dockslot" style={{ height: dock }}>
+              {/* key={item.id}：换条目时整体重建，不会多画一帧旧详情。 */}
               <DetailDock
+                key={selected.id}
                 sessionId={sessionId}
                 item={selected}
                 t={t}
@@ -683,27 +707,6 @@ export function TrajectoryView({ sessionId, openTab, visible = true }: ViewProps
           </>
         )}
       </div>
-      <dialog
-        ref={dialog}
-        className="cc-dialog"
-        onClick={(event) => {
-          if (event.target === dialog.current) dialog.current?.close();
-        }}
-      >
-        <div className="cc-dialoghead">
-          <span className="cc-title">{t("detail.title")}</span>
-          <button type="button" className="cc-btn" onClick={() => dialog.current?.close()}>
-            {t("dialog.close")}
-          </button>
-        </div>
-        <div className="cc-dialogbody">
-          {selected !== undefined && dialogDetail !== undefined ? (
-            <DetailBody detail={dialogDetail} t={t} item={selected} />
-          ) : (
-            <div className="cc-empty">{t("detail.loading")}</div>
-          )}
-        </div>
-      </dialog>
     </div>
   );
 }

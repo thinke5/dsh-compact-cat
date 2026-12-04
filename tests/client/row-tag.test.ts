@@ -1,5 +1,6 @@
-import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vite-plus/test";
+import type { ContextItem } from "../../src/trajectory/types.js";
+import { tagText } from "../../src/client/items.js";
 
 /**
  * 行内的工具名 / 注入名 tag 必须包在自己的容器里。
@@ -8,20 +9,33 @@ import { describe, expect, it } from "vite-plus/test";
  * 直接挂在 `.cc-badge` 上，于是 `bash`、`agent-instructions` 也长成胶囊，
  * 与旁边的“已压缩”“报错”徽标串在一起，行首看起来像样式的 bug。
  */
-const view = readFileSync(new URL("../../src/client/TrajectoryView.tsx", import.meta.url), "utf8");
-const styles = readFileSync(new URL("../../src/client/styles.css", import.meta.url), "utf8");
+function node(kind: ContextItem["kind"], tool?: string): ContextItem {
+  return {
+    id: "i1",
+    ref: { seq: 1 },
+    kind,
+    tool,
+    label: "x",
+    visible: true,
+    tokens: { input: 0 },
+    children: [],
+  } as ContextItem;
+}
 
 describe("行内 tag", () => {
-  it("工具名渲染成 cc-tag，而不是借用 cc-badge", () => {
-    const row = /function Row\([\s\S]*?\n}/.exec(view)?.[0] ?? "";
-    expect(row).toContain('className="cc-tag"');
-    expect(row).not.toMatch(/className="cc-badge">\s*\{item\.tool\}/);
+  it("只有注入、调用与子调用显示工具名", () => {
+    expect(tagText(node("call", "bash"))).toBe("bash");
+    expect(tagText(node("sub", "read"))).toBe("read");
+    expect(tagText(node("inject", "agent-instructions"))).toBe("agent-instructions");
   });
 
-  it("cc-tag 不带徽标的内边距与边框", () => {
-    const rule = /\.cc-tag\s*\{([^}]*)\}/.exec(styles)?.[1] ?? "";
-    expect(rule).not.toBe("");
-    expect(rule).not.toContain("border");
-    expect(rule).not.toContain("padding:0 5px");
+  it("用户、助手与压缩条目没有行首 tag", () => {
+    expect(tagText(node("user", "bash"))).toBeUndefined();
+    expect(tagText(node("assistant", "bash"))).toBeUndefined();
+    expect(tagText(node("compaction", "bash"))).toBeUndefined();
+  });
+
+  it("调用类条目没有工具名时不显示空 tag", () => {
+    expect(tagText(node("call"))).toBeUndefined();
   });
 });

@@ -34,9 +34,14 @@ export function TurnBlock({ turn, t, collapsed, renderItem, onToggleTurn }: Turn
         data-kind="turn"
         onClick={() => onToggleTurn(turn.turn)}
         role="row"
+        aria-expanded={!collapsed}
         tabIndex={0}
         onKeyDown={(event) => {
-          if (event.key === "Enter") onToggleTurn(turn.turn);
+          // 鼠标能点的，键盘也要能点：Enter 与 Space 都开合这一轮。
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            onToggleTurn(turn.turn);
+          }
         }}
       >
         <div className="cc-main">

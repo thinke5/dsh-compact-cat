@@ -4,6 +4,9 @@ import { describe, expect, it } from "vite-plus/test";
 /**
  * 样式放在独立的 `styles.css` 里，由组件以 `?inline` 取回原文字符串。
  * 不再把 CSS 塞进 TS 字符串常量——那种写法被压成一行，读不了也改不动。
+ *
+ * 这里只留能挡打包回归与注入风险的两条：导入方式与 `</style>` 安全。
+ * 格式（行宽、花括号空格）交给 `vp fmt`，不再用测试断言。
  */
 const css = readFileSync(new URL("../../src/client/styles.css", import.meta.url), "utf8");
 const view = readFileSync(new URL("../../src/client/TrajectoryView.tsx", import.meta.url), "utf8");
@@ -14,12 +17,8 @@ describe("样式来源", () => {
     expect(view).not.toContain("./styles.js");
   });
 
-  it("CSS 文件可读：规则一行一条、没有压成一行的声明块", () => {
-    // 每条声明独占一行
-    const longLines = css.split("\n").filter((line) => line.length > 160);
-    expect(longLines).toEqual([]);
-    // 选择器与左花括号之间留空格
-    expect(css).not.toMatch(/\.cc-[\w-]+\{/);
+  it("CSS 以文本形式塞进 <style>，因此不得含 </style>", () => {
+    expect(css.toLowerCase()).not.toContain("</style");
   });
 
   it("关键规则仍在", () => {

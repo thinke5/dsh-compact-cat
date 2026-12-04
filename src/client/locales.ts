@@ -28,6 +28,8 @@ export const zh = {
   "state.loading": "加载中…",
   "state.error": "读取失败",
   "state.retry": "重试",
+  "state.stale": "数据可能已过期：最近几次读取失败，下面仍是上一次成功读取的结果。",
+  "state.paused": "面板未打开，暂停读取。打开侧栏后自动继续。",
   "state.errorHint":
     "读取失败：浏览器可能还没有宿主的登录凭据。请从 DSH 打印的带 token 的地址打开页面，或刷新后重试。",
   "badge.hidden": "已压缩",
@@ -37,7 +39,6 @@ export const zh = {
   "detail.title": "条目详情",
   "detail.none": "点击左侧任意一行",
   "detail.close": "收起",
-  "dialog.close": "关闭",
   "detail.tab.detail": "详情",
   "detail.tab.args": "参数",
   "detail.tab.raw": "原始 JSON",
@@ -107,6 +108,8 @@ export const en = {
   "state.loading": "Loading…",
   "state.error": "Failed to load",
   "state.retry": "Retry",
+  "state.stale": "Data may be stale: the latest reads failed, so this is the last successful result.",
+  "state.paused": "Panel is closed, reading is paused. It resumes when the sidebar is open.",
   "state.errorHint":
     "Failed to load: the browser may lack the host's login cookie. Open the tokenized URL DSH printed, or reload and retry.",
   "badge.hidden": "Compacted",
@@ -116,7 +119,6 @@ export const en = {
   "detail.title": "Item detail",
   "detail.none": "Pick any row on the left",
   "detail.close": "Close panel",
-  "dialog.close": "Close",
   "detail.tab.detail": "Detail",
   "detail.tab.args": "Arguments",
   "detail.tab.raw": "Raw JSON",
