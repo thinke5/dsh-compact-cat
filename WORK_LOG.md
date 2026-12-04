@@ -58,11 +58,41 @@
 - 行首 tag 必须用自己的 `.cc-tag`，不能借 `.cc-badge`：徽标有内边距与边框，tool 名挂上去会和“已压缩 / 报错”胶囊串样式。注入类显示注入名，工具调用与子调用显示工具名。
 - 行的数值列用 `minmax(0,1fr) min-content`，条长上限仍是 52px 并按对数刻度缩放；写死 64px 会在 360px 宽的侧栏里把标签压成一行只剩半句。
 - 取数里 `turns=0` 表示“宿主默认窗口”，此时**不下发**该参数；早期无条件下发 `turns=20`，把宿主配置的窗口覆盖成了固定值。翻页是追加（`PAGE + 偏移`），“全部历史”请求 500 轮（宿主路由的截断上限，`windowTurns` 对 0 视为全部，所以不能直接传 0）。
-
 - 主题必须跟随宿主，不能自带一套：早期 `.cc-root` 写死了 `--dsw-alias-*` 的浅色值，暗色模式下整块仍是白底。宿主只在 `<body>` 上切换 `data-ds-dark-theme`（设置里的浅 / 深 / 跟随系统都落到这一个属性），变量定义见 `dsh-client-ui-theme/src/styles/design-platform.css`。刻意不存在的变量：`border-neutral`、`border-subtle`、`accent-primary`——引用它们不会报错，只会取到继承值或空值（空背景 = 色条整条消失）。现在只允许使用宿主真实存在的 `label-primary|secondary`、`bg-layer-1..3`、`bg-mask-3`，其余（描边、强调、报错、条色）用 `--cc-*` 映射到 `--dsw-static-*` 色板，并在 `body[data-ds-dark-theme] .cc-root` 里换成同色板更亮的一档。`tests/client/theme-dark.test.ts` 守住三点：不重定义宿主变量、不引用不存在的宿主变量、硬编码颜色只出现在 `--cc-*` 定义里。
 - 条目配色不能在组件里内联解析：内联 `background: var(--x)` 在变量缺失时静默失效，色条和圆点直接消失（用浅色板做本地演练时多次踩到）。行按 `data-tint="user|inject|assistant|call|sub"` 在 CSS 里给自己的 `--cc-color`，圆点与色条只认这一个变量。
 - 只有工具调用、没有正文的助手消息不作为“助手输出”展示：那只是调用的载体，标签写成“（仅工具调用）”，并打 `toolCallOnly` 让行按次级文字色、斜体、淡圆点弱化。
 - 详情“结果”tab 与工具轨迹同构：渲染结果（模型读到的纯文本）在前，原始结果（进入上下文前的块结构）在后。**调用条目的 seq 指向 `tool/call`，它自己没有结果**，结果在同 `callId` 的 `tool/result` 上（`message.toolCallId` / `message.source.callId`）；早期按 seq 直接取事件，渲染结果退化成调用 JSON。只认“调用 → 结果”一个方向，结果条目自身的详情仍取它自己；调用尚无结果时如实显示“无结果”，不拿调用事件顶替。压缩遮蔽区间用 `shadowRangeOf`（`compaction/*` 的 `shadowedRange` 优先，旧数据才在 replace 的 `surfaceOp` 上）。
+
+## 审查后的修正（正确性）
+
+这一轮把“看起来能跑、实际会错”的地方一次清掉，结论按可复用的教训记：
+
+- **压缩次数按区间归并，不按事件去重**：宿主先写计量事件（`compaction/*` 带 `shadowedRange`）、再写同区间的 replace，这是**同一次压缩**。早期用 `pendingShadow.has(event.seq)` 去重，而比对的 replace 与被记的计量事件 seq 必然不同，集合永远命中不了，同一次压缩被计成 2 次。归并键改成 `${start}-${end}`，计数与 token 扣减都只做一次。
+- **遮蔽区间必须在解析入口校验**：会话 jsonl 是磁盘上的外部数据，`endSeq` 写成 `1e15` 或字符串时，下游 `for (seq = start; seq <= end)` 展开会占满 CPU 与内存——实测一条畸形事件就能让测试 worker 直接 SIGABRT。所有区间读取收敛到 `normalizeRange` 一个出口（有限整数、`start <= end`、跨度上限 10 万），非法区间按“没有区间”处理。`compaction/*` 缺 `shadowedRange` 时要回退到它自己的 `surfaceOp`，否则旧数据的整段遮蔽会凭空消失。
+- **系统底噪只能计一次**：首轮 step 内、首条用户消息之前的 `developer/message`（工具增量等）早期既加进 `system.tokens`、又作为 `inject` 条目进本轮 `items`，`closeTokens` 与 `totalTokens` 系统性高估。改为底噪只含系统提示词，developer 消息只作为条目出现。夹具里没有 `developer/message`，这条路径当时零覆盖。
+- **统计口径统一为“已加载窗口”**：`calls`/`subs` 早期是全会话累计，而 `items`/`defer`/`turnCount` 只算窗口，`turns=1` 时自相矛盾。现在全部按窗口内的条目数算。
+- **归属不明必须让位**：`takeoverDecision` 早期只有 `owner.fiber?.state === ACTIVE` 才让位，owner 没有 fiber 或宿主新增状态值时落到 `dispose`，会**销毁别的插件正在提供的压缩服务**。改为默认让位，只有两种证据才算自身残留（`owner === ctx`，或 fiber 明确处于 DISPOSED/UNLOADING），`disposeCompaction` 加硬守卫。卸载登记没有额外加 effect：`owner === ctx` 已覆盖热重载复用同一 ctx 的撞名场景，再加一层会在 inject 回调之外引入新的 effect 注册点。
+- **读取失败不等于“不存在”**：store 早期把 `sessions.get` / `snapshotEvents` 的异常全部静默 catch 成 `undefined`，路由回 404，现场只能看到“session not found”，而真正原因进了黑洞。现在读取失败直接抛给路由（回 500 + 诊断），只有确实取不到会话才回 404；一次请求只取一次会话（多次 `get` 之间会话可能被释放，会出现“has 说有、snapshot 取不到”）。事件入口校验 `seq` 为有限整数，非法事件丢弃并记诊断——`NaN` 会让条目 id、遮蔽区间比较与详情查找（`===`）全部失配。
+- **两条注册面共用同一套围栏**：早期 `connection.fetch` 上的精确 Fetch 路由直接 `route.answer(request)`，不过只读方法 / 回环 Host / 同源 Origin 校验，鉴权只是“假设成立”；而 `entry.ts` 自己承认注册面与分发面不是同一套作用域。`/api/compact-cat/diag`（带会话 id）也在这条路径上。现在两条注册面过同一个 `fence`，connection 在场但缺 `requestRejection` 时明确 warn。handler 里 URL 构造与围栏判定必须和取数放在**同一个 try**：早期它们在 try 之外，绝对形式的 `req.url` 或 `requestRejection` 抛错会让异常逃出 handler，请求永远挂起。
+- **路由安装要幂等**：inject 回调在服务重新提供时可能再次触发、热重载 `apply()` 也可能重入，早期每次都往两个注册表各注册一遍且丢掉上一次的 disposer。现在用 `WeakMap<ctx, disposer>` 先卸后装。
+- **列表切换会话要整体重建**：`sessionId` 变化时早期只 abort 旧请求，snapshot / 翻页偏移 / 展开集合 / 选中项全部保留，新会话加载期间仍渲染旧会话的树，选中项还会拿旧 `ref.seq` 去新会话取原文。用 `key={sessionId}` 重建最简单，没有中间态。
+- **重试不能靠 ref**：`reload` 写成 `useRef` 并放进依赖数组时，改 ref 不产生 state 更新，effect 不会重跑，“重试”按钮点了没有任何请求发出。改用 `useState` 计数器作依赖。
+- **死代码会让按需取数翻倍**：`<dialog>` 没有任何 `showModal()` 调用、永远打不开，但选中行的 effect 仍在每次选中时再发一次 `fetchDetail`，与详情面板重复——直接违反“原文只按需获取”。删掉弹层与那个 effect，只留一处取数。
+- **过期响应要检查 aborted**：`catch` 里检查了 `controller.signal.aborted`、`then` 里没检查，A 请求 resolve 后被清理仍会写入。`then` 同样要检查。
+- **轮询要有超时与退避**：无超时的挂起请求让 `finally` 永不执行，轮询彻底停摆；成功过一次后失败被静默吞掉，用户看到“冻结的旧数据”。现在加请求超时、指数退避（封顶 30 秒），并在已有数据时提示可能已过期。面板不可见时要有独立的中性状态，不能停在“加载中”再给出“可能没有登录凭据”的误导提示。
+- **翻页不能把列表变短**：`turns=0` 走宿主默认窗口（默认 20），早期点一次“加载更早”请求 `PAGE + 偏移 = 20`，宿主配置 `recentTurns > 20` 时已显示的轮次会消失。改用服务端返回的 `turnCount` 计算下一次请求量（不小于已加载 + PAGE）。
+- **类型契约只留真实产出的字段**：恒为 0 的 `TokenCount.output`、从不赋值的 `DetailView.decision`、从不产出的 `InfoKind("job")` 与 `VisibleSegment` 全部删除，`TokenCount` 只剩 `input`。`deferStat` 改读条目上已挂的 `policy`，不再重新调 `decide()`——判定一旦有状态或有代价，列表与统计就会分叉。`subCallId` 的文档曾声称“从父调用参数里切片段”，实现只拼了标签，已按实际情况改写。
+- **`takeoverPresets` 是预留开关，不是已实现的能力**：`src/host/gate.ts` 全文死代码（无人 import），`installPresetGate` 还往宿主 ctx 直接写 `ctx.compactionGate`。已删除该文件与它的打包入口、导出；保留配置键（既有 profile 与 `cordis.patch.yml` 依赖它），schema 描述改为如实说明当前不接管预设。
+- **配置白名单丢弃要留痕**：宿主升级新增压缩选项时，`hostConfig` 的白名单会无声丢弃，表现为“配置没生效”而无从判断。丢弃时记一条诊断列出键名。
+
+### 测试策略的教训
+
+- **“断言源码里含有某字符串”不是行为测试**：`panel-chrome`（数 `className="cc-fold"` 出现次数）、`panel-folded`（断言源码含 `DEFAULT_OPEN_TURNS = 1`）、`row-tag`（正则匹配 `function Row` 片段）、`styles-source`（断言没有超过 160 字符的行）这类测试重构即误报，且完全不验证行为。做法是把可测逻辑抽成纯函数放进独立模块、断言纯函数；只保留两类源码断言——防打包回归（CSS 用 `?inline` 导入）与防主题回归（CSS 变量白名单）。
+- **“只断言返回值是函数”的测试等于空转**：`installRoutes` 在没有 webServer 时只断言返回函数，实现整体什么都不做也能过。改成断言“确实没有向任何注册表注册路径”且 disposer 可调用。
+- **修复必须做反向验证**：把修复回退一格，确认对应测试变红。区间校验那条回退后直接复现 SIGABRT，证明测试真的抓得住原问题而不是恒真。
+- 客户端测试环境是 `environment: "node"`，没有 DOM，且不引入 jsdom / RTL：组件渲染行为靠 `react-dom/server` 做真实渲染断言，其余靠抽出纯函数。
+- 边界数据要专门造：夹具里没有 `developer/message`、没有 summary+replace 成对事件、没有 meter、没有 turn=0、没有畸形 seq/区间，这些路径当时全部零覆盖。
+
 ## 环境
 
 - 测试 API 必须从 `vite-plus/test` 导入：仓库未直接安装 `vitest`，`"vitest"` 与 `"vp/test"` 都无法解析。
