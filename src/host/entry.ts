@@ -13,7 +13,7 @@ const YIELDED = "spine: 已有其他插件提供压缩服务，本插件不注�
 import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { hostFaces, loadCompactionBasic, loadSchema, optionalService } from "./adapter.js";
-import { configSchema, hostConfig, pluginConfig } from "../config/index.js";
+import { configSchema, hostConfig, pluginConfig, setConfigTrace } from "../config/index.js";
 import { createStore } from "./store.js";
 import { installRoutes, setTraceSink } from "./routes.js";
 import { mountService } from "../engine/lifecycle.js";
@@ -47,41 +47,52 @@ try {
 /** 诊断环形日志：每个进程保留最近 40 条，供 `diag` 路由与启动日志读取。 */
 const DIAG: string[] = [];
 let diagFile: string | undefined;
+let diagDirReady = false;
 
 export function diagnostics(): readonly string[] {
   return [...DIAG];
 }
 
-setTraceSink((message: string) => {
-  DIAG.push(`${new Date().toISOString()} ${message}`);
+/**
+ * 记一条诊断：进环形日志，并落一份到 DSH 目录下的 diag.log。
+ *
+ * 宿主的图形启动看不到终端输出，落盘是唯一可回溯的记录。
+ * `mkdirSync` 只在首次真正要写盘时执行一次，之后每条诊断只追加。
+ */
+function record(line: string): void {
+  DIAG.push(line);
   if (DIAG.length > 40) DIAG.shift();
   try {
     const home = process.env.DSH_HOME ?? `${process.env.HOME ?? ""}/.dsh`;
     diagFile ??= `${home}/compaction-spine/diag.log`;
-    mkdirSync(dirname(diagFile), { recursive: true });
-    appendFileSync(diagFile, `${new Date().toISOString()} ${message}\n`);
+    if (!diagDirReady) {
+      mkdirSync(dirname(diagFile), { recursive: true });
+      diagDirReady = true;
+    }
+    appendFileSync(diagFile, `${line}\n`);
   } catch {
-    // 只读目录等情况下忽略。
+    // 只读目录等情况下忽略：诊断写不进去不能影响主流程。
+    diagDirReady = false;
   }
+}
+
+setTraceSink((message: string) => {
+  record(`${new Date().toISOString()} ${message}`);
+});
+
+// config 层只声明"需要诊断通道"，通道在这里注入：两条路径汇到同一处落盘，
+// config 不必 import host 的任何模块。
+setConfigTrace((message: string) => {
+  record(`${new Date().toISOString()} ${message}`);
 });
 
 export function remember(ctx: any, message: string): void {
   const line = `${new Date().toISOString()} ${message}`;
-  DIAG.push(line);
-  if (DIAG.length > 40) DIAG.shift();
+  record(line);
   try {
     ctx.logger?.info?.(`[compact-cat] ${message}`);
   } catch {
     // 日志写失败不影响主流程。
-  }
-  // 落一份到 DSH 目录下的文件：宿主的图形启动看不到终端输出，这是唯一可回溯的记录。
-  try {
-    const home = process.env.DSH_HOME ?? `${process.env.HOME ?? ""}/.dsh`;
-    diagFile ??= `${home}/compaction-spine/diag.log`;
-    mkdirSync(dirname(diagFile), { recursive: true });
-    appendFileSync(diagFile, `${line}\n`);
-  } catch {
-    // 写盘失败（只读目录等）不影响激活。
   }
 }
 
@@ -99,6 +110,9 @@ export function createStock(ctx: any, config: any): unknown {
   return new Stock(ctx, hostConfig(config));
 }
 
+/** 上一次路由安装的清理函数：服务重新提供、热重载 apply 重入时都要先卸旧的。 */
+const routeDisposers = new WeakMap<object, () => void>();
+
 function installTrajectory(ctx: any, config: any): void {
   const settings = pluginConfig(config);
   if (!settings.inspectorEnabled) {
@@ -115,6 +129,9 @@ function installTrajectory(ctx: any, config: any): void {
       // 作用域，拿到的 connection 与浏览器请求实际分发用的不是同一套作用域。
       const connection =
         optionalService(ctx, "connection") ?? optionalService(scoped, "connection");
+      // 幂等：inject 回调可能再次触发、热重载的 apply() 也可能重入。
+      // 先把上一次的注册卸掉，否则同一路径会在两个注册表里各留一份旧条目。
+      routeDisposers.get(ctx)?.();
       const dispose = installRoutes(
         { webServer, connection, connectionFetch: connection?.fetch },
         store,
@@ -131,12 +148,17 @@ function installTrajectory(ctx: any, config: any): void {
           },
         ],
       );
+      const disposeAll = (): void => {
+        routeDisposers.delete(ctx);
+        dispose();
+      };
+      routeDisposers.set(ctx, disposeAll);
       const faces = hostFaces(scoped);
       remember(
         ctx,
         `路由已装配 webServer=${faces.webServer} connection=${faces.connection} fetch面=${typeof connection?.fetch?.register}`,
       );
-      return dispose;
+      return disposeAll;
     };
     if (typeof ctx.inject === "function") {
       // 一次等齐：注入回调里不能再注册 effect，也不能再调用 inject。
@@ -170,7 +192,15 @@ class CompactCatEntry {
   apply(): void {
     remember(this.ctx, "apply 开始");
     void this.install().catch((error: unknown) => {
-      remember(this.ctx, `激活失败：${toError(error).message}`);
+      const message = `激活失败：${toError(error).message}`;
+      remember(this.ctx, message);
+      // 只进诊断会让宿主插件行照样显示“已激活”，现场以为压缩正常。
+      // 失败必须以 warn 级别明确上报。
+      try {
+        this.ctx.logger?.warn?.(`[compact-cat] ${message}`);
+      } catch {
+        // 日志写失败不影响主流程。
+      }
     });
   }
 
