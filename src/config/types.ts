@@ -5,7 +5,7 @@ export interface ConfigSource {
 
 /** 压缩猫自身的插件开关；默认全部保持宿主原版行为。 */
 export interface PluginConfig {
-  /** 是否接管官方预设；false 时完全交还宿主原版压缩。 */
+  /** 预留开关：当前不接管预设，压缩行为与宿主原版一致。 */
   takeoverPresets: boolean;
   /** 是否显示压缩检查侧栏。 */
   inspectorEnabled: boolean;

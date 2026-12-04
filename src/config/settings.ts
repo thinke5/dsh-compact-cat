@@ -1,5 +1,6 @@
 import { PLUGIN_DEFAULTS, PLUGIN_KEYS } from "./defaults.js";
 import { HOST_KEYS } from "./host-keys.js";
+import { writeConfigTrace } from "./trace.js";
 import type { ConfigSource, PluginConfig } from "./types.js";
 
 /** 宿主配置可能是 schemastery 的值对象，读取时统一取值。 */
@@ -16,13 +17,24 @@ export function plain(value: unknown): unknown {
  *
  * 只放行 `HOST_KEYS`：宿主会因为一个未知键把整行插件判为无效并禁用，
  * 那份静默失效比“少一个配置项”严重得多。
+ *
+ * 被丢掉的键不是无声无息的：记一条诊断，列出键名，否则宿主新增配置后
+ * 现场只会看到“配置没生效”，无从判断是键名不认识还是值被剥离。
  */
 export function hostConfig(config: ConfigSource = {}): ConfigSource {
   const next: ConfigSource = {};
+  const dropped: string[] = [];
   for (const [key, value] of Object.entries(config ?? {})) {
-    if (PLUGIN_KEYS.has(key) || !HOST_KEYS.includes(key)) continue;
+    if (PLUGIN_KEYS.has(key)) continue;
+    if (!HOST_KEYS.includes(key)) {
+      dropped.push(key);
+      continue;
+    }
     const current = plain(value);
     if (current != null) next[key] = current;
+  }
+  if (dropped.length > 0) {
+    writeConfigTrace(`宿主配置里有未识别的键，已丢弃：${dropped.join("、")}`);
   }
   return next;
 }

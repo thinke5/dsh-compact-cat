@@ -30,7 +30,6 @@
     },
     "./client": "./lib/client.js",
     "./engine": "./lib/engine.js",
-    "./gate": "./lib/gate.js",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json"
   },

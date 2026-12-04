@@ -14,7 +14,7 @@ export function configSchema(z: any, stockSchema?: any) {
     takeoverPresets: z
       .boolean()
       .default(PLUGIN_DEFAULTS.takeoverPresets)
-      .description("接管新加载的官方预设；关闭后交还宿主原版压缩。")
+      .description("预留：当前不接管预设，压缩行为与宿主原版一致。")
       .volatile(),
     inspectorEnabled: z
       .boolean()

@@ -26,7 +26,6 @@ export default defineConfig({
       entry: {
         index: "src/host/entry.ts",
         engine: "src/engine/index.ts",
-        gate: "src/host/gate.ts",
         cli: "src/cli.ts",
       },
       outDir: "lib",
