@@ -38,11 +38,54 @@ describe("压缩服务接管", () => {
   it("服务属于已卸载的 fiber 时也按残留处理", () => {
     const ctx = makeCtx();
     expect(takeoverDecision(ctx, service({ fiber: { state: 5 } }))).toBe("dispose");
+    expect(takeoverDecision(ctx, service({ fiber: { state: 4 } }))).toBe("dispose");
   });
 
   it("服务由其他活动插件提供时让位", () => {
     const ctx = makeCtx();
     expect(takeoverDecision(ctx, service({ fiber: { state: 2 } }))).toBe("yield");
+  });
+
+  it("归属不明时默认让位：owner 没有 fiber", async () => {
+    const ctx = makeCtx();
+    const spy = { disposed: 0 };
+    const current = service({ logger: {} }, spy);
+    expect(takeoverDecision(ctx, current)).toBe("yield");
+    (ctx as unknown as { compaction: unknown }).compaction = current;
+    const mounted = await mountService(ctx, () => ({ created: true }));
+    expect(mounted).toEqual({ skipped: "busy" });
+    expect(spy.disposed).toBe(0);
+  });
+
+  it("归属不明时默认让位：fiber 状态是宿主新增的未知值", async () => {
+    const ctx = makeCtx();
+    const spy = { disposed: 0 };
+    const current = service({ fiber: { state: 3 } }, spy);
+    expect(takeoverDecision(ctx, current)).toBe("yield");
+    (ctx as unknown as { compaction: unknown }).compaction = current;
+    const mounted = await mountService(ctx, () => ({ created: true }));
+    expect(mounted).toEqual({ skipped: "busy" });
+    expect(spy.disposed).toBe(0);
+  });
+
+  it("owner 完全缺失时让位，且不会调 dispose", async () => {
+    const ctx = makeCtx();
+    const spy = { disposed: 0 };
+    const current = { ctx: undefined, async dispose() { spy.disposed += 1; } };
+    (ctx as unknown as { compaction: unknown }).compaction = current;
+    const mounted = await mountService(ctx, () => ({ created: true }));
+    expect(mounted).toEqual({ skipped: "busy" });
+    expect(spy.disposed).toBe(0);
+  });
+
+  it("disposeCompaction 守卫：他人 ACTIVE 的服务一律不动", async () => {
+    const spy = { disposed: 0 };
+    const other = service({ fiber: { state: 2 } }, spy);
+    await disposeCompaction(other, makeCtx());
+    expect(spy.disposed).toBe(0);
+    // 没有传自身上下文时同样保守。
+    await disposeCompaction(other);
+    expect(spy.disposed).toBe(0);
   });
 
   it("让位时不创建任何服务", async () => {
@@ -63,12 +106,16 @@ describe("压缩服务接管", () => {
   });
 
   it("卸载失败不会阻止重新创建", async () => {
+    const ctx = makeCtx();
     const failing = {
-      ctx: makeCtx(),
+      ctx,
       async dispose() {
         throw new Error("boom");
       },
     };
-    await expect(disposeCompaction(failing)).resolves.toBeUndefined();
+    await expect(disposeCompaction(failing, ctx)).resolves.toBeUndefined();
+    (ctx as unknown as { compaction: unknown }).compaction = failing;
+    const mounted = await mountService(ctx, () => ({ created: true }));
+    expect(mounted.service).toEqual({ created: true });
   });
 });

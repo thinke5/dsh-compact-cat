@@ -5,21 +5,19 @@
  * 所以进入激活前先看服务归谁：
  *
  * - 没有服务：直接建。
- * - 服务属于本条目自己（`ctx` 就是当前上下文）或属于已卸载的 fiber：都是残留，先卸再建。
- * - 服务由其他活动插件提供：让位，本插件不注册实现。
+ * - 服务属于本条目自己（`ctx` 就是当前上下文）或属于已明确卸载的 fiber：都是残留，先卸再建。
+ * - 其余（其他活动插件提供，或归属不明）：一律让位，本插件不注册实现。
+ *
+ * 归属不明必须让位：owner 没有 fiber、宿主新增了未知状态值时，我们没有证据证明
+ * 那是自己的残留，而强拆会把别的插件正在提供的压缩服务打掉。
  */
-import { currentCompaction, disposeCompaction } from "../host/adapter.js";
-
-/** Cordis 的 ACTIVE 状态值：只有处于这个状态的服务才算被别人正常持有。 */
-const ACTIVE = 2;
+import { currentCompaction, disposeCompaction, isOwnResidue } from "../host/adapter.js";
 
 export type Takeover = "create" | "dispose" | "yield";
 
 export function takeoverDecision(ctx: any, current: any): Takeover {
   if (!current) return "create";
-  const owner = current.ctx;
-  if (!owner || owner === ctx) return "dispose";
-  return owner.fiber?.state === ACTIVE ? "yield" : "dispose";
+  return isOwnResidue(current, ctx) ? "dispose" : "yield";
 }
 
 export interface Mounted {
@@ -33,6 +31,6 @@ export async function mountService(ctx: any, create: () => unknown): Promise<Mou
   const current = currentCompaction(ctx);
   const decision = takeoverDecision(ctx, current);
   if (decision === "yield") return { skipped: "busy" };
-  if (decision === "dispose") await disposeCompaction(current);
+  if (decision === "dispose") await disposeCompaction(current, ctx);
   return { service: create() };
 }

@@ -33,9 +33,34 @@ export function currentCompaction(ctx: any): any {
   }
 }
 
-/** 卸载一个由插件自己创建的压缩服务实例：调 dispose，并清掉它注册的 Cordis 提供。 */
-export async function disposeCompaction(instance: any): Promise<void> {
+/** Cordis 的 fiber 状态：ACTIVE 之外，只有明确进入卸载流程的才算残留。 */
+const ACTIVE = 2;
+const UNLOADING = 5;
+const DISPOSED = 4;
+
+/**
+ * 能否证明这个压缩服务是本插件自己的残留。
+ *
+ * 只有两种证据：owner 就是当前上下文（本条目自己），或 owner 的 fiber 明确处于
+ * 已卸载态。其余一律视为“归属不明”——可能是别的插件正在提供的服务，
+ * 强拆会直接把别人的压缩服务打掉，所以必须让位。
+ */
+export function isOwnResidue(instance: any, self: any): boolean {
+  const owner = instance?.ctx;
+  if (!owner || self === undefined) return false;
+  if (owner === self) return true;
+  const state = owner.fiber?.state;
+  return state === DISPOSED || state === UNLOADING;
+}
+
+/**
+ * 卸载一个由插件自己创建的压缩服务实例：调 dispose，并清掉它注册的 Cordis 提供。
+ *
+ * 守卫是硬性的：无法证明是自身残留时什么都不做，绝不对他人 ACTIVE 的服务调 dispose。
+ */
+export async function disposeCompaction(instance: any, self?: any): Promise<void> {
   if (!instance) return;
+  if (!isOwnResidue(instance, self)) return;
   try {
     await instance.dispose?.();
   } catch {
@@ -43,7 +68,7 @@ export async function disposeCompaction(instance: any): Promise<void> {
   }
   try {
     // 状态值 2 是 Cordis 的 ACTIVE；其余状态说明实例已经卸载过。
-    if (instance.ctx?.fiber?.state === 2) await instance.ctx.fiber.dispose();
+    if (instance.ctx?.fiber?.state === ACTIVE) await instance.ctx.fiber.dispose();
   } catch {
     // 同上：卸载失败不应阻止重新加载。
   }
