@@ -11,4 +11,18 @@ export interface PluginConfig {
   inspectorEnabled: boolean;
   /** 首屏加载最近多少轮；更早的轮次按需加载。 */
   recentTurns: number;
+
+  // ── 二期：按轮压缩（M3）──────────────────────────────────────
+  /** 二期总开关（灰度）；默认关闭，压缩行为与一期完全一致。 */
+  compactionEnabled: boolean;
+  /** 最近 N 个已结束的工具轮原样保留。 */
+  keepRecentTurns: number;
+  /** 低于此请求压力不启动（口径：`totalTokens`）。 */
+  minTokens: number;
+  /** 一次 pass 的净收益下限（token）。 */
+  minGainTokens: number;
+  /** 单次 pass 的写入条数上限。 */
+  maxEditsPerPass: number;
+  /** 账本目录；留空用 `<DSH_HOME>/compaction-spine/ledger`。 */
+  ledgerDir: string;
 }

@@ -105,13 +105,118 @@
 - **失败提示按状态码分流**：只有 401/403 才提示“可能没有登录凭据”（`state.errorHintAuth`），其余失败给通用提示。早期无条件显示登录提示，把暂态 404 误导成登录问题。
 - 读取错误统一用 `HttpError`（带 `status`），`statusOf` 只从它取状态码；网络错误与超时没有状态码，按普通失败退避。
 
+## 二期 M0：Spike（2026-12-07）
+
+- **可以用安装包里的真实宿主代码离线跑验证**：`ELECTRON_RUN_AS_NODE=1 "/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness" <脚本>` 能直接 `import` `app.asar/dsh/node_modules/@deepseek-ai/*`。所以"写入后重载是否过 V4 校验"这类问题不必靠推断，直接用宿主原版 `Session.create()` + `assertReleasedV4Relationships()` 跑。真实会话日志是 concatenated zstd 帧，要按帧扫描逐帧解压（`zlib.zstdDecompressSync`），不能整文件解压。
+- **`session.append` 不做 V4 关系层校验**：轮次已关闭后写 replace、`shadowedSeqs` 与当前 surface 切片不符、遮蔽受保护的 `system/message` 头 —— `append` 全部接受，只有重载（V4）才拒绝，且是 `SessionPersistenceCorruptionError`（整个会话无法恢复）。⇒ 这三项必须由插件自己的 guard 实现，不能指望宿主兜底。
+- **批量 `session.append(inputs)` 的原子性成立但只覆盖 surface 契约**：非法成员（replace 目标不在 surface、data 含 BigInt）会让整批零写入；逐条 append（官方 pruner 的做法）第一条落盘后第二条失败，append-only 不可回滚。
+- **候选判据不能写"无 `sourceEventSeqs`"**：217 个真实会话 / 9934 个 `tool/result` 实测，append 的 `tool/result` 本来就带 `sourceEventSeqs: [tool/call 的 seq]`（9809 个，0 例外）。判据必须是「append + `src` 恰好指向一个 `tool/call`」。
+- **插件绝不能写 `session/end-seed`**：孤儿 `compaction/start` 期间任何 `turn/start` 都会让下次读取失败，而 `end-seed` 只在 resume/fork 构造时追加。看似写一条就能解锁 —— 实测 `end-seed{inherited:true}` 会让**完整 restore 直接失败**，`end-seed{}` 会与宿主 resume 的叠成两条。处置是"检测到孤儿 start 就停用本会话压缩 + 告警"。
+- **用 `Session.create(seed)` 构造探针会污染判据**：带 seed 的构造器自动追加 `session/end-seed`，把孤儿 `compaction/start` 提前 orphan 化。测这类问题要手工拼连续 seq 后直接调 V4 校验器。
+- **`turn-stopping`（serial）与 `pre-step`（waterfall）没有 per-listener containment**：监听器抛错会让**整轮以 error 结束**；`turn-stopping` 返回任何非 `null/false/undefined` 的值会让 serial 提前 bail（后续监听器不执行）。`ctx.sessions.flush` 的 rejection 同理。⇒ 写入点必须全捕获、返回值恒为 `undefined`。
+- **`deferLoading` 不能避免 header churn**：`tools/change` 只是 emit、agent-loop 不监听它；churn 来自下次构建请求时比较装配结果与已记录 header，而 `deferLoading` 仍参与 `headerEquals` 逐字段比较。它只能省 provider 侧声明前缀重写。
+- **token 两套口径不能混用**：写 `shadowedTokenCount` 必须用 `heuristicTokens`（shadow-price 协议是 O(1) 纯投影折叠，要与自身 append 一致）；触发/保留/收缩判定必须用路由价 `tokens`（宿主 `compactPressure` 用它）。混用会在有图片/文件的会话上大幅漂移。
+
+## 二期 M1：先决修复 + 可回溯底座（2026-12-07）
+
+- **`shadowedRange` 是 surface 位置区间，不是 seq 数值区间**：宿主按位置解析（两个端点各自 `surface.indexOf`，要求 `shadowedSeqs` 精确等于切片），所以 `start` **可以大于** `end`。一期按 `for (seq = start; seq <= end)` 数值展开，在「先小 replace、再宿主大 summary」时整段遮蔽会凭空消失。修复：新增 `src/trajectory/surface.ts` 做增量折叠，遮蔽集合优先取 `shadowedSeqs`，缺失才按端点在折叠出的序列上定位。
+- **投影层的"可见工件"与宿主 surface 不是同一个集合**：投影层还要挂 `tool/call` 与 `tool/ptc-dispatch`，但 replace 的端点是宿主 surface 上的节点 seq。折叠必须用投影层口径（含两类调用事件），否则 `indexOf` 定位全错。新数据的 `compaction/*` 事件没有 `surfaceOp`（log-only），不能当 append 推进序列；只有带 `surfaceOp` 的旧数据形态才走 replace 分支。
+- **`restored` 必须是独立第三态**：恢复也是一次 replace，"后写为准"会把恢复后的节点仍标成 `prune`。识别靠内容指纹 + 沿遮蔽链回溯到原始事件（restore 遮蔽的是占位节点，直接比占位内容永远不相等）。`originOf` 的方向是"替身 → 它取代的节点"，查询时沿链下溯到第一个非替身事件。
+- **原文读取必须账本驱动**：`trajectory/detail.ts` 的 `shadowedText` 按 seq 找原事件，选中我们自己的占位节点时读回的是占位本身。`src/ledger/recall.ts` 先查账本拿 `originalHash`、再读日志校验，返回 `ok / missing / mismatch / unknown-handle` 四态（typed，不是异常）。
+- **账本状态机只有四个态、终态不可转移**：`prepared` 是唯一入口，`applied`/`abandoned`/`unknown` 都是终态（append-only 里修正靠追加）。启动对账按 `replaceSeq` 重扫日志——宿主没有"某次 append 是否落盘"的查询 API，唯一真相是日志；日志不可查写 `unknown` 并停用该会话压缩。
+- **记录键必须含 `targetSeq`/`replaceSeq`/`generation`**：否则"恢复后再压"会命中旧记录被当成幂等跳过。`replaceSeq` 缺省时用 `-1` 占位保持键稳定。
+- **canonical 哈希只覆盖 `message.content`**：外层 `role`/`source`/`toolCallId` 在 restore 时必须与原事件一致（宿主只允许改 `content`），不构成"内容被换过"的判据；含进去反而让等价原文算出不同哈希。键排序用码点比较而非 `localeCompare`（后者随运行时 locale 变化）。
+- **账本不可写 ⇒ `LedgerRefusingError`（typed）**：所有压缩以 typed 错误拒绝，transcript 永不被触碰。坏行按行隔离；文件名走字符白名单编码（单射，不碰撞）；文件 0600、目录 0700。
+- **反向验证已做**：把 `shadowedSeqsAt` 换回数值展开后 4 个测试变红，恢复后 271 项全绿。
+
+## 二期 M2：策略 + 门禁 + 执行器（2026-12-07）
+
+- **占位不能改 `source.kind`**（修正计划 §4.7）：计划写"占位用自定义 `source.kind`（`compact-cat/placeholder`）"，但宿主的 replace 契约要求**除 `message.content` 外 data 必须深度 JSON 相等**（`assertToolResultRewrite`），改 source 会让 append 直接抛 `tool/result surface replacement may change only content`。占位的身份靠内容文本承载。
+- **执行器必须带原事件的完整 `data`**：不能只传 `{ message: { content } }`。`PlannedEdit.originalData` 保存原 data，写入时 `{ ...originalData, message: { ...originalMessage, content } }`；guard 第 8 项校验它与日志一致。
+- **guard 第 12 项是 V4 关系层三项**：`turnIsOpen`（tail 无未配对 `turn/end`）、`hasOpenCompaction`（tail 无未配对 `compaction/start`）、protected head 不在 `shadowedSeqs` 内。三项都由 guard 自己实现——`append` 不管，损坏到下次重载才暴露。
+- **孤儿 `compaction/start` 让 guard 直接拒绝整批**：不是"跳过这一次"。实测孤儿期间任何 `turn/start` 都会让下次读取失败。
+- **`flush` 的三种结果映射到账本三态**：`true` → `applied`；`false`（无持久化监听器）→ `unknown`（不能当已应用）；抛错 → `unknown` 且**必须吞掉**（`turn-stopping` 无 containment，冒泡会让整轮变 error）。
+- **批量 append 抛错 ⇒ 账本全部 `abandoned` 且无 `replaceSeq`**：已实测批量失败是零写入，所以 `prepared` 记录里没有 replaceSeq 的那批一定没落盘。
+- **记录键含 `targetSeq`/`replaceSeq`/`generation` ⇒ "恢复后再压"是新记录**：真正的幂等靠"目标已不在 surface / 已有 applied 记录"在计划阶段拦掉，不靠记录键碰撞。
+- **候选判据与策略层都要有"命中 0 个"的反例测试**：反向验证已做——把判据退回 v2 初稿的"无 `sourceEventSeqs`"后 5 个测试变红；去掉 guard 的 V4 三项后 3 个测试变红。
+- **策略层 MVP 只上三条**：`error/keep`（分类守卫，失败输出是诊断线索不能压）、`bash/placeholder`、`noop/keep`（兜底）。`read/stale` 等与 survivor gate 一起在 M6——那时才有第二条 drop 规则。
+- **结果分类只看结构信号**：`isError`、`[exit code: N]`、PTC 结果 JSON 的 `exitCode`、`[stderr]`。不靠关键词——"error"/"failed" 在正常输出里到处都是（读一个讲错误码的文件就会误判）。
+
+## 二期 M3：触发 + 配置 + 可观测（2026-12-07）
+
+- **写入点只有一个：`agent/turn-stopping`**（serial、awaited、在 `turn/end` 之前）。三条硬纪律：① 无 per-listener containment，抛错让整轮变 error ⇒ 全捕获；② 返回非 `null/false/undefined` 会让 serial 提前 bail（后续监听器不执行）⇒ 恒返回 `undefined`；③ 不是每轮一次（steer 场景会再触发）⇒ 幂等（候选判据天然排除已替换节点）。
+- **配置键只加 6 个**（`compactionEnabled`/`keepRecentTurns`/`minTokens`/`minGainTokens`/`maxEditsPerPass`/`ledgerDir`）。宿主按自身 schema 校验整份插件配置，出现未知键会**整行静默禁用**，每多一个键就多一个"整条插件消失"的失败模式。`urgentRatio` 不进配置（常量 0.9）。
+- **`minTokens`/`minGainTokens`/`maxEditsPerPass` 允许 0**（0 = 不设下限），所以不能用一期 `count()`（它把 `< 1` 当非法回退默认）。
+- **per-session 诊断是 M3 的验收前置**：一期 `DIAG` 是进程级 40 条环形缓冲，多会话互相挤掉——"为什么这条没被压"在有并发会话时根本查不到。新增 `src/host/diagnostics.ts`（每会话 40 条、最多 32 会话、淘汰最久未写入的）+ `/api/compact-cat/session-diag` 路由。跳过原因用 `SkipReason` 枚举，UI 与诊断共用同一份中文说明。
+- **跳过原因必须能落到诊断**：`runPass` 的每个 early-return 都写一条（disabled / below-min-tokens / no-candidates / below-min-gain / guard-rejected / host-compaction-open / turn-closed / ledger-refusing / breaker-tripped / session-unknown / error）。guard 失败时把每项校验编号与目标 seq 都写进消息。
+- **计量失败不写**：门禁依赖 `totalTokens`，估算会让"越压越贵"判断失真 ⇒ `measure` 抛错直接 `error` 跳过。
+- **启动对账接在 `agent/created`**：悬空的 `prepared` 按 `replaceSeq` 重扫日志；日志不可查 ⇒ 停用该会话压缩（不是"视为已应用"）。
+- **触发层与接线都做注入式**：`TriggerDeps` 把宿主能力（读事件、surface、计量、append、flush）全部参数化，所以 28 项测试脱离 DSH 运行。代价是**真实宿主行为仍未被测试覆盖**，只能靠 `.tmp/m0/` 的离线实测。
+- **M3 离线实测（真实宿主包）**：`measure` 的 O(surface) 遍历 + clone 在 245 事件 / 56 节点下 0.016 ms；`snapshotEvents` 0.001 ms（走缓存）；`eventAt` 0.012 ms；每次 replace 使 `contentGeneration` 与 `replaceGeneration` **都 +1**；独立 Session 的 `flush` 抛 `not live in this store`（已由 try/catch 兜住）。**仍需活 agent 验证的 6 项**见计划 §6.1.7。
+
+## 二期 M4：UI（2026-12-07）
+
+- **不新建入口**：全部落在现有"压缩轨迹"面板上——状态条在面板顶部，策略信息在详情区新增的"策略"tab。
+- **状态条是 M3 验收前置的落地**：显示最近一条诊断（pass / skip / error + 原因全文）、该会话是否已停用、未开启时的设置提示。数据来自 `/api/compact-cat/session-diag`，与轨迹同一节奏轮询，**失败静默**（诊断只是辅助信息，取不到不该让整个面板报失败）。
+- **`Decision` 类型漂移了两次，都被测试抓到**：M2 策略层已产出 `placeholder` 而 `trajectory/types.ts` 还只有 `keep | defer`；M4 补 `drop`/`seal` 时发现策略层自己也没声明全。现在两处**同形**（投影层不依赖策略层，所以各声明一次），由 `tests/policy/decision-parity.test.ts` 用 `satisfies` 在**类型层面**长期守住——这类漂移编译期就报，不用等运行时。
+- **`restored` 在行内与详情里表现不同**：行内标记只有三个单字（`restored` 归入"留"，因为模型现在看到的就是原文）；详情区必须能说出"已恢复"这层意思，所以另加 `fateKeyOf` 映射到独立文案。
+- **样式纪律**：状态条与策略区的每个块都带 `overflow-wrap: anywhere` + `min-width: 0`（360px 窄宽下长跳过原因不能横向溢出）；颜色一律走 `--cc-*` 变量，深色由 `body[data-ds-dark-theme] .cc-root` 覆盖，不硬编码。
+- **组件测试用 `react-dom/server` 断言输出内容**，不断言源码类名或常量（WORK_LOG 批评过的反模式）。zh/en 键集合一致性也有测试守住（缺 en 会回退成键名）。
+- **`diagEnabled` 的推断**：面板读不到插件配置，所以"已开启"按"诊断里有记录或已停用"推断，否则按未开启显示——二期默认关闭，这样不会误报成已开启。
+
+## 二期 M5：recall 工具 + 恢复（2026-12-07）
+
+- **`recall` 常驻注册**（`agent/created` 注册、`agent/disposed` 注销），不按需注册：S4 静态确证 `tools/change` 只是 emit、agent-loop 不监听它，churn 来自下次构建请求时比较 header ⇒ 按需注册反而每次都制造 `request/header{reason:'change'}` + `developer/message`。`deferLoading: true` 只降 provider 侧声明前缀重写成本，**不能**避免 header 事件。
+- **`@deepseek-ai/dsh-tools` 不在 devDependencies 里**（宿主运行时依赖，打包时 `deps.neverBundle` 留外部）⇒ `loadDefineTool` 用变量说明符的动态 import（`import(spec as string)`），让类型检查不解析这个包。
+- **`recall` 的输出 schema 只用白名单关键字**：`type/oneOf/properties/required/additionalProperties/items/enum/const` + 注解。有测试遍历 schema 树守卫（注意：`properties`/`items` 的下一层是**属性名**，不是关键字）。
+- **额度三层上限 + fail-closed**：单次 / 每轮 / 窗口比例。窗口未知或计数不可读时**拒绝**（`quota-exceeded`）——`recall` 返回的是不可信原文，是明确的注入放大面，fail-open 等于让压缩变成摆设。
+- **截断必须给提示留额度**：第一版按 4 字符/token 截断后拼上"已截断"提示，重新估算反而**超出**额度（10 → 13）。现在先扣掉提示的 token 再截正文，并循环收窄直到不超。
+- **恢复必须走 marker turn**：`agent.followup(marker)` → `turn/start` → pre-step 里写 prune+replace → 返回 `{kind:'reject'}` → `turn/end{blocked}`。marker 消息不进 transcript 但**永久留在日志里**，所以文本压到最短；`source.kind` 必须是宿主认识的 producer-owned 值（用 `agent-message` + `relay`）。
+- **`nextTurn` 必须从日志推算**：V4 要求 `turn/start.turn === nextTurn`，宿主压缩与 resume 补的 closers 都会改变它，不能自己维护计数器。
+- **写路由与只读围栏不是同一套**：只读对非 GET/HEAD 直接 405。写围栏要 POST + **强制**同源 Origin（缺失即拒，只读允许缺失）+ `sec-fetch-site: same-origin`（不是 `none`/`same-site`）+ 自定义头（防简单请求 CSRF）+ body 上限 + `Idempotency-Key` + 速率限制（每分钟 6 次）。
+- **UI 只发意图**：客户端 POST 后由宿主开启 marker turn，真正的写入在 pre-step 里。客户端永远不能直接改写会话。
+- **`PolicyPanel` 不持有 state**：含 hooks 的组件不能被 `renderToStaticMarkup` 直接调用（没有 dispatcher），所以恢复按钮拆成独立子组件，只在 `onRestore` 存在时渲染；测试改用 `createElement` 渲染元素。
+- **反向验证**：放宽写围栏的 Origin 强制 + 把额度改 fail-open → 2 个测试变红，恢复后 494 项全绿。
+
+## 插件页配置表单（2026-12-07）
+
+- **宿主插件页没有 schema 自动表单渲染器**。`dsh-settings` 的 `describe()` 会产出表单数据（schema / value / revision），`autoGenerate` 也只是透传字段，但全 asar 里**零个客户端消费者**去画它。插件页的配置表单 100% 来自插件自己往 `plugins.row.config` / `plugins.bundle.config` / `plugins.item` 三个 slot 注册的自绘组件（dsh-context 与 dsh-live-compact 都是这么做的）。
+- **slot key 必须是 `<包名>#<行 id>` = `dsh-compact-cat#compaction-spine`**（宿主 `config-ledger.ts` 的 `rowConfigKey`），写错就静默不出「配置」按钮。
+- **用 `SettingsFormModel` 而不是自己调 `ctx.remote.settings.mutate`**：它自带 save / discard / resetField、overridden 标记与失败保留草稿。字段定义里数字字段交给宿主的 `settingsNumberField`，布尔/文本字段自己写 `format`/`parse`（宿主没有布尔字段构造器）。
+- **primitives 必须走动态 `require`，不能用静态 import**：客户端包在 `__ModuleLoader__.load({ factory(require) })` 里执行，宿主通过那个 `require` 提供 `@deepseek-ai/dsh-client-ui-primitives`。静态 import 会让测试环境直接报 `Could not resolve "@deepseek-ai/dsh-client-ui-primitives"`（实测），也会让产物把它当普通依赖。`vite.config.ts` 的 `neverBundle` 保证产物里留下的是 require 调用，**不打包第二份**（已验证产物无类定义）。
+- **布尔字段的非法输入按"清除覆盖"处理**，不写入脏值：`parse` 只认 `true`/`false`，其余（含留空）返回 `{kind:'unset'}`，回落到继承层/默认值。
+- **schema 加载失败不能静默降级**：原代码 `static Config = Schema ?? Stock?.Config ?? Engine?.Config`，`Schema` 构造失败时会退到宿主原版的 11 个键 —— 插件自己的 9 个配置项在插件页**完全消失**，而宿主插件行照样显示"已激活"。现在失败时 warn 上报。
+- **改 `package.json` 会触发 pnpm 依赖自检**，非 TTY 下报 `ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY`。这是 WORK_LOG 记过的退化场景：逐项执行 `./node_modules/.bin/{vp,tsc}`。
+
+## 侧栏入口重复与配置页不出现（2026-12-07）
+
+- **侧栏两个入口的根因是"两条路径都注册"**：早期注释说两条都注册是为了防时序（better-sidebar 常比本插件晚就绪），但 better-sidebar 会把宿主 tab 类型的 guide 转成自己的卡片 —— 两条都生效就是**导航页出现两个「压缩轨迹」**。现在 `betterSidebar` 服务存在时**只**走它，不存在才回退宿主注册表。
+- **profile 的 `guideOrder` 会落盘两条**：宿主把注册结果写进 `~/.dsh/profiles/desktop/cordis.patch.yml` 的 `guideOrder`（`dsh-better-sidebar:dsh-compact-cat::better::dsh-compact-cat::better` 与 `dsh-compact-cat::dsh-compact-cat`）。代码改成互斥后，**已落盘的旧条目不会自动消失**，需要手工删掉 `dsh-compact-cat::dsh-compact-cat` 那一行。
+- **`withService` 原本完全静默**：注册失败既不抛错也不记诊断，表现为"界面上什么都没有"，无从排查。现在失败进 `console.warn`（客户端没有 diag 通道，浏览器控制台是唯一可查处）。
+- **配置页不出现的排查顺序**：`ctx.inject(['configForms'])` 拿不到服务 → `hostPrimitives()` 返回 undefined（`globalThis.require` 不在或形状不对）→ slot key 写错（必须 `<包名>#<行 id>`）→ 宿主没重新加载客户端包。
+
+## 配置页样式错乱：插件页不在 `.cc-root` 里（2026-12-07）
+
+- **样式注入只在侧栏面板里**：`ensureStyle()` 原本写在 `TrajectoryView.tsx`，只有侧栏面板挂载时才注入。插件页的配置表单没有样式，表现为"标签、输入框、说明挤成一行"。
+  - ⇒ 注入逻辑抽到 `src/client/style.ts`（`TrajectoryView` 与 `index.tsx` 都要调，放一处会形成循环导入），两处都调。
+- **插件页不在 `.cc-root` 里**：侧栏面板的 CSS 变量（`--cc-line` / `--cc-danger` / `--cc-fate-*`）定义在 `.cc-root` 上，插件页没有那个祖先 ⇒ **依赖这些变量的选择器整块失效**。
+  - ⇒ `.cc-config` 自带 `--cc-config-line` / `--cc-config-muted`（带 fallback），不引用 `.cc-root` 的变量。有测试守住。
+- **`@deepseek-ai/dsh-client-ui-primitives` 在宿主客户端包里取不到**（`globalThis.require` 抛错，它内联进了前端 bundle）⇒ 去掉 primitives 依赖，改用 `configForms.get(ns)` 的 scope（`getSnapshot` / `subscribe` / `set`）自绘控件，与 dsh-context 同一路线。live-compact 依赖 `SettingsFormModel`，同样不工作。
+- **`configForms` 必须用属性访问**：`ctx.inject(['configForms'], cb)` 的回调里 `scoped.configForms` 能拿到，`ctx.get('configForms')` 拿不到。
+- **slot 用 `plugins.bundle.config`（key = 包名），不是 row**（key = `<包名>#<行 id>`）：宿主渲染条件是 `configured = ledger.bundles.has(openPkg.name)`；row slot 在当前宿主上不出现。
+- **`slots.inject` 必须包在 `configForms.whileServed([NS], …)` 里**：它调 `mirror.ensure()`（没有它 scope 拿不到宿主 `describe()` 的快照），并保证只在宿主确实服务本 ns 时才注册 slot。
+- **每条 early-return 都要 `report()`**：三处静默 return 让排查只能靠猜。现在成功时也报一条。
+- **验证 `describe()` 是否产出本插件的 ns**：临时加只读路由返回 `ctx.get('settings').describe()` 的 ns 列表。实测 23 个 ns 里**含 `compaction-spine`**。验证完必须移除该路由。
+- **`Stock.Config` 的 `volatileForm` 是 `undefined`**：宿主原版的 11 个字段全部非 volatile。所以 `static Config = Schema ?? Stock?.Config` 一旦降级，`describe()` 会**整份跳过**（`if (form === undefined) return []`），插件页连配置区块都不会有。这印证了"schema 加载失败必须 warn"的必要性。
+- **`dsh web` 隔离验证的做法**：`DSH_HOME=<repo>/.tmp/verify-home dsh --profile web --no-open`；插件写进 `profiles/web/cordis.patch.yml`（**顶层 YAML 数组**）；软链工作区到 `.tmp/verify-home/profiles/web/node_modules/dsh-compact-cat`；端口被占时用 `--patch` 覆盖 `webserver` 的 `host`+`port`（只给 `port` 会报 `$.host missing required value`）。取页面要带 token 且 `curl -L -c/-b` 跟随 303 保留 cookie。
+
 ## 门禁
 
-最近一次实测（2026-12-04，`pnpm check` 串行跑通）：
+最近一次实测（2026-12-07，退化路径逐项跑通；`pnpm check` 因改 `package.json` 触发 pnpm 非 TTY 自检失败）：
 
-| 项目     | 命令             | 结果                    |
-| -------- | ---------------- | ----------------------- |
-| 类型     | `pnpm typecheck` | 通过                    |
-| 静态检查 | `pnpm lint`      | 61 文件，0 警告 0 错误  |
-| 测试     | `pnpm test`      | 26 文件 168 项通过      |
-| 构建     | `pnpm build`     | 宿主 + 客户端构建成功   |
+| 项目     | 命令                            | 结果                    |
+| -------- | ------------------------------- | ----------------------- |
+| 类型     | `./node_modules/.bin/tsc --noEmit` | 通过                 |
+| 静态检查 | `./node_modules/.bin/vp lint`   | 0 警告 0 错误（108 文件）|
+| 测试     | `./node_modules/.bin/vp test`   | 43 文件 522 项通过      |
+| 构建     | `./node_modules/.bin/vp pack`   | 宿主 + 客户端构建成功   |

@@ -17,11 +17,15 @@ import { configSchema, hostConfig, pluginConfig, setConfigTrace } from "../confi
 import { createStore } from "./store.js";
 import { installRoutes, setTraceSink } from "./routes.js";
 import { mountService } from "../engine/lifecycle.js";
+import { installTrigger } from "./wiring.js";
+import type { SessionDiagnostics } from "./diagnostics.js";
 
 let Engine: any = null;
 let Stock: any = null;
 let Schema: any = null;
 let loadError: Error | null = null;
+/** schema 构造失败的原因：降级到 Stock.Config 时必须明确上报（否则配置项在插件页静默消失）。 */
+let schemaError: Error | null = null;
 
 try {
   const engine = await import("../engine/index.js");
@@ -40,8 +44,12 @@ try {
 try {
   const schema = await loadSchema();
   Schema = configSchema(schema.default, Stock?.Config);
-} catch {
+} catch (error) {
+  // ⚠️ 不能静默降级到 Stock.Config：那样插件页只会显示宿主原版的 11 个键，
+  // 插件自己的 9 个配置项**在界面上完全消失**，而宿主插件行照样显示"已激活"。
+  // 现场只会看到"配置页没有我要的开关"，无从判断是 schema 构造失败还是键名写错。
   Schema = null;
+  schemaError = toError(error);
 }
 
 /** 诊断环形日志：每个进程保留最近 40 条，供 `diag` 路由与启动日志读取。 */
@@ -113,6 +121,34 @@ export function createStock(ctx: any, config: any): unknown {
 /** 上一次路由安装的清理函数：服务重新提供、热重载 apply 重入时都要先卸旧的。 */
 const routeDisposers = new WeakMap<object, () => void>();
 
+/** 上一次触发层安装的清理函数：与路由同理，热重载重入时先卸旧的。 */
+const triggerDisposers = new WeakMap<object, () => void>();
+
+/** 触发层的 per-session 诊断（面板与诊断路由读跳过原因）。 */
+let sessionDiagnostics: SessionDiagnostics | undefined;
+
+/**
+ * 安装二期的按轮压缩触发层。
+ *
+ * 与轨迹路由一样做成"可选能力 + 幂等安装 + 成对卸载"：
+ * 监听器注册失败只写诊断，不影响压缩引擎与只读轨迹。
+ */
+function installCompactionTrigger(ctx: any, config: any): void {
+  try {
+    triggerDisposers.get(ctx)?.();
+    const handle = installTrigger(ctx, pluginConfig(config), (message: string) => {
+      remember(ctx, message);
+    });
+    sessionDiagnostics = handle.diagnostics;
+    triggerDisposers.set(ctx, () => {
+      handle.dispose();
+      if (sessionDiagnostics === handle.diagnostics) sessionDiagnostics = undefined;
+    });
+  } catch (error) {
+    remember(ctx, `按轮压缩触发层未安装：${toError(error).message}`);
+  }
+}
+
 function installTrajectory(ctx: any, config: any): void {
   const settings = pluginConfig(config);
   if (!settings.inspectorEnabled) {
@@ -145,6 +181,26 @@ function installTrajectory(ctx: any, config: any): void {
                 status: 200,
                 headers: { "content-type": "application/json; charset=utf-8" },
               }),
+          },
+          {
+            // per-session 诊断：跳过原因必须能被面板读到，否则首次开启压缩就是"盲开"。
+            path: "/api/compact-cat/session-diag",
+            answer: (request: Request) => {
+              const url = new URL(request.url);
+              const sessionId = url.searchParams.get("session");
+              if (sessionId === null || sessionId.length === 0) {
+                return new Response(JSON.stringify({ error: "missing session" }), {
+                  status: 400,
+                  headers: { "content-type": "application/json; charset=utf-8" },
+                });
+              }
+              const entries = sessionDiagnostics?.read(sessionId) ?? [];
+              const disabled = sessionDiagnostics?.disabled(sessionId) ?? false;
+              return new Response(JSON.stringify({ session: sessionId, disabled, entries }), {
+                status: 200,
+                headers: { "content-type": "application/json; charset=utf-8" },
+              });
+            },
           },
         ],
       );
@@ -213,7 +269,16 @@ class CompactCatEntry {
     // 诊断收集：宿主插件行只显示“是否激活”，这里把关键步骤记成一个环形日志，
     // 通过 `GET /api/compact-cat/diag` 暴露出来，便于在真实环境里定位。
     remember(ctx, "install 开始");
+    if (schemaError !== null) {
+      // 插件页只会显示宿主原版的键，插件自己的配置项消失：必须 warn，不能只进诊断。
+      const message = `配置表单不可用：插件自己的配置项不会出现在插件页（${schemaError.message}）`;
+      remember(ctx, message);
+      ctx.logger?.warn?.(`[compact-cat] ${message}`);
+    }
     installTrajectory(ctx, config);
+    // 触发层在引擎之前装：它只读会话与计量，不依赖压缩服务。
+    // 总开关默认关闭 ⇒ 装了也不会写任何东西。
+    installCompactionTrigger(ctx, config);
     const reason = loadError?.message ?? "engine missing";
     if (!Engine && !Stock) throw new Error(NOT_TAKEOVER + reason);
     if (Engine) {

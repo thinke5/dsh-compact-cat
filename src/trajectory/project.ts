@@ -16,6 +16,7 @@ import {
   oneLine,
   isReplace,
   shadowRangeOf,
+  shadowingOf,
   isCompaction,
   fatesOf,
   data,
@@ -87,17 +88,6 @@ interface CallState {
  * 区间优先取宿主计量事件（`compaction/summary|prune` 的 `shadowedRange`），
  * 旧数据把区间写在 replace 自己的 `surfaceOp` 上，也一并认。
  */
-function replacedSeqs(events: readonly RawEvent[]): Set<number> {
-  const targets = new Set<number>();
-  for (const event of events) {
-    if (!isCompaction(event) && !isReplace(event)) continue;
-    const range = shadowRangeOf(event);
-    if (range === undefined) continue;
-    for (let seq = range.start; seq <= range.end; seq += 1) targets.add(seq);
-  }
-  return targets;
-}
-
 /** 一次压缩的归并键：同一区间的计量事件与随后的 replace 属于同一次压缩。 */
 function shadowKey(range: { start: number; end: number }): string {
   return `${range.start}-${range.end}`;
@@ -107,11 +97,12 @@ function shadowKey(range: { start: number; end: number }): string {
 function rangeTokens(
   events: readonly RawEvent[],
   meter: ProjectOptions["meter"],
-  range: { start: number; end: number },
+  seqs: readonly number[],
 ): number {
   let total = 0;
-  for (const event of events) {
-    if (event.seq < range.start || event.seq > range.end) continue;
+  for (const seq of seqs) {
+    const event = events[seq];
+    if (event === undefined) continue;
     total += tokensOf(event, meter).input;
   }
   return total;
@@ -280,7 +271,9 @@ function injectLabel(event: RawEvent, text: string): { kind: string; label: stri
 interface BuildState {
   events: readonly RawEvent[];
   replaced: Set<number>;
-  /** 每个被压缩掉的 seq 最终的处理结果（摘 / 删），按最后写下的那次压缩算。 */
+  /** 每条压缩/替换事件遮蔽了哪些 seq（surface 折叠结果，只算一次）。 */
+  shadowed: Map<number, number[]>;
+  /** 每个被压缩掉的 seq 最终的处理结果（摘 / 删 / 恢复），按最后写下的那次压缩算。 */
   fates: Map<number, Fate>;
   meter: ProjectOptions["meter"];
   /** 工作区根目录：签名里的绝对路径去掉这个前缀。 */
@@ -471,8 +464,9 @@ function collectEvent(state: BuildState, event: RawEvent, currentTurn: number): 
     return turnNumber;
   }
   if (isReplace(event) || isCompaction(event)) {
+    const seqs = state.shadowed.get(event.seq);
     const range = shadowRangeOf(event);
-    if (range !== undefined) {
+    if (seqs !== undefined && range !== undefined) {
       // 按区间归并：宿主先写计量事件、再写同区间的 replace，这是同一次压缩，
       // 只计一次数、只扣一次 token。按事件 seq 去重永远命中不了（两条事件 seq 不同）。
       const key = shadowKey(range);
@@ -480,7 +474,7 @@ function collectEvent(state: BuildState, event: RawEvent, currentTurn: number): 
         state.countedShadows.add(key);
         state.compactions += 1;
         const turn = ensureTurn(state, turnNumber);
-        turn.removed += rangeTokens(state.events, state.meter, range);
+        turn.removed += rangeTokens(state.events, state.meter, seqs);
       }
     }
     // 压缩摘要本身是模型可见的一条消息，继续往下挂到树上。
@@ -600,9 +594,12 @@ export function projectTrajectory(
   events: readonly RawEvent[],
   options: ProjectOptions = {},
 ): TrajectorySnapshot {
+  // surface 折叠只做一次：遮蔽集合与处理结果都从它派生，避免重复折叠与口径分叉。
+  const fold = shadowingOf(events);
   const state: BuildState = {
     events,
-    replaced: replacedSeqs(events),
+    replaced: new Set([...fold.shadowed.values()].flat()),
+    shadowed: fold.shadowed,
     fates: fatesOf(events),
     meter: options.meter,
     cwd: options.cwd,

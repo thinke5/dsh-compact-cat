@@ -10,9 +10,12 @@ import { Component, useCallback, useEffect, useMemo, useRef, useState } from "re
 import type { ComponentType, ReactNode } from "react";
 import type { ContextItem, DetailView, TrajectorySnapshot } from "../trajectory/types.js";
 import { fetchDetail, fetchSnapshot } from "./api.js";
+import { fetchSessionDiag, type SessionDiag } from "./session-diag.js";
+import { DiagBar } from "./diag-bar.js";
 import { DOCK_DEFAULT, Icon, SplitHandle } from "./chrome.js";
 import { detailHead } from "./detail-label.js";
 import { DEFAULT_DETAIL_TAB, DETAIL_TABS, type DetailTab } from "./detail-tabs.js";
+import { PolicyPanel } from "./policy-panel.js";
 import { isEmptyPair, resultPairOf, type ResultSection } from "./result-pair.js";
 import { DETAIL_MEASURE_KEY, currentLang, measureKey, translatorFor } from "./i18n.js";
 import { barWidth, fateMark, fateTitleKey, flattenItems, itemTokens, maxItemTokens, signatureOf, tagText, tintOf } from "./items.js";
@@ -28,8 +31,8 @@ import { hintKeyOf, isRetryablePending, nextDelay, statusOf } from "./failure.js
 import { defaultOpenTurns, reconcileOpenTurns } from "./turn-state.js";
 import { LoadEarlier, TurnBlock, formatTokens } from "./turns.js";
 import { en, type LocaleKey } from "./locales.js";
-// 样式是独立 CSS 文件，`?inline` 取回原文；`vp pack` 不认 `?raw`，用途等价。
-import styles from "./styles.css?inline";
+// 样式注入抽到 `style.ts`：插件页的配置表单也要调，放这里会形成循环导入。
+import { ensureStyle } from "./style.js";
 
 /** 侧栏会话上下文：宿主通过 slot 注入；没有时面板提示未选中会话。 */
 export interface SidebarTabInfo {
@@ -49,22 +52,6 @@ type Translator = (key: LocaleKey) => string;
 
 /** 默认展开的轮数：只有最新一轮展开，前面几轮仍逐条列出，但各自收起。 */
 const DEFAULT_OPEN_TURNS = 1;
-
-/** 样式只按 id 注入一次：侧栏与主栏可能同时挂两个面板实例。 */
-const STYLE_ID = "compact-cat-styles";
-
-/**
- * 注入面板样式。每个面板实例各注入一份 `<style>` 会让样式节点随面板开关反复增减，
- * 这里按 id 去重：已存在就复用。
- */
-function ensureStyle(): void {
-  if (typeof document === "undefined") return;
-  if (document.getElementById(STYLE_ID) !== null) return;
-  const node = document.createElement("style");
-  node.id = STYLE_ID;
-  node.textContent = styles;
-  document.head.append(node);
-}
 
 /** 可见性、报错、子调用数的徽标。 */
 function Badges({ item, t }: { item: ContextItem; t: Translator }) {
@@ -291,6 +278,7 @@ function DetailBody({
         <pre className="cc-pre">{detail.arguments ?? t("detail.noArgs")}</pre>
       ) : null}
       {tab === "raw" ? <pre className="cc-pre">{detail.raw ?? ""}</pre> : null}
+      {tab === "policy" ? <PolicyPanel item={item} t={t} /> : null}
       {tab === "result" ? (
         <>
           {detail.shadowed !== undefined ? (
@@ -534,12 +522,52 @@ export function TabErrorBoundary(props: BoundaryProps): ReactNode {
   return <Boundary {...props} />;
 }
 
+/**
+ * 取 per-session 诊断：与轨迹同一节奏轮询。
+ *
+ * 失败静默：诊断只是辅助信息，取不到不该让整个面板报失败。
+ * 404（路由/会话尚未就绪）同样静默，与 `useTrajectory` 的暂态处理一致。
+ */
+function useSessionDiag(sessionId: string | undefined, visible: boolean) {
+  const [diag, setDiag] = useState<SessionDiag | undefined>();
+  useEffect(() => {
+    if (sessionId === undefined || !visible) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const tick = (): void => {
+      const controller = new AbortController();
+      const handle = timeoutSignal(controller.signal, REQUEST_TIMEOUT);
+      fetchSessionDiag((input, init) => fetch(input, init), sessionId, handle.signal)
+        .then((value) => {
+          if (!cancelled) setDiag(value);
+        })
+        .catch(() => {
+          // 诊断取不到不影响主面板：保持上一次的结果。
+        })
+        .finally(() => {
+          handle.dispose();
+          if (!cancelled) timer = setTimeout(tick, POLL_INTERVAL);
+        });
+    };
+    tick();
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [sessionId, visible]);
+  return diag;
+}
+
 export function TrajectoryView({ sessionId, openTab, visible = true }: ViewProps) {
   // 语言只在首帧取一次：宿主不提供可订阅的语言变化事件，换语言要刷新面板才生效。
   const t = useMemo(() => translatorFor(currentLang()), []);
   useEffect(ensureStyle, []);
   // 轮数 0 表示宿主配置的默认窗口；翻页在 useTrajectory 里换算成追加量。
   const { snapshot, error, status, turns, setTurns, reload } = useTrajectory(sessionId, visible);
+  const diag = useSessionDiag(sessionId, visible);
+  // 二期默认关闭：诊断路由在没有触发层时返回空记录，所以"未开启"由配置决定。
+  // 面板读不到插件配置 ⇒ 只要诊断里有记录就按已开启显示，否则按未开启。
+  const diagEnabled = diag !== undefined && (diag.entries.length > 0 || diag.disabled);
   // 展开的轮次集合：在里面就展开。默认只有最新一轮，见下面的对账 effect。
   const [openTurns, setOpenTurns] = useState<ReadonlySet<number>>(new Set());
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(new Set());
@@ -642,6 +670,7 @@ export function TrajectoryView({ sessionId, openTab, visible = true }: ViewProps
     setTurns(nextTurnsParam(snapshot?.turnCount ?? loaded.length, turns, PAGE));
   return (
     <div className="cc-root" data-density="compact">
+      <DiagBar diag={diag} enabled={diagEnabled} t={t} />
       {snapshot !== undefined ? <Stats snapshot={snapshot} t={t} /> : null}
       {snapshot !== undefined && error !== undefined ? (
         <div className="cc-note cc-stale" role="status">

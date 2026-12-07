@@ -94,10 +94,17 @@ export function signatureOf(item: ContextItem): string {
  * 单字是为了在一行里挤得下：行首已经有工具名与签名，再长就挤掉签名了。
  * 调用本身与它的结果可能被分开处理（调用还在、结果被剪掉），此时按更"重"的那一侧标：
  * 删 > 摘 > 留。
+ *
+ * `restored`（曾被压缩、已恢复回原文）按"留"显示：模型现在看到的就是原文，
+ * 标成"删"会让人以为原文没了。
  */
 export type FateMark = "留" | "摘" | "删";
 
-const FATE_RANK: Record<ContextItem["fate"] & string, number> = { extract: 1, prune: 2 };
+const FATE_RANK: Record<ContextItem["fate"] & string, number> = {
+  extract: 1,
+  prune: 2,
+  restored: 0,
+};
 
 const FATE_TITLE_KEYS = {
   留: "fate.keep",
@@ -114,4 +121,20 @@ export function fateMark(item: ContextItem): FateMark {
 /** 标记对应的悬停说明文案键；标记本身是单字，说清含义只能靠 title。 */
 export function fateTitleKey(mark: FateMark): LocaleKey {
   return FATE_TITLE_KEYS[mark];
+}
+
+/**
+ * fate 原值 → 说明文案键。
+ *
+ * 与 `fateTitleKey` 的区别：行内标记只有三个单字（`restored` 归入"留"），
+ * 但详情区要能说出"已恢复"这层意思——否则用户看不到原文为什么又回来了。
+ */
+const FATE_KEYS = {
+  extract: "fate.extract",
+  prune: "fate.prune",
+  restored: "fate.restored",
+} as const satisfies Record<NonNullable<ContextItem["fate"]>, LocaleKey>;
+
+export function fateKeyOf(fate: NonNullable<ContextItem["fate"]>): LocaleKey {
+  return FATE_KEYS[fate];
 }

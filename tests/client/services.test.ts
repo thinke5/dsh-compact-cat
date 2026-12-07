@@ -110,7 +110,21 @@ describe("客户端服务读取", () => {
     expect(host.disposes()).toBeGreaterThan(0);
   });
 
-  it("退化路径上服务已就绪时照常注册", () => {
+  it("没有 better-sidebar 时回退宿主 tab 注册表", () => {
+    const calls: string[] = [];
+    const host = strictContext({
+      sidebarRightTabs: {
+        register: (definition: { kind: string }) => {
+          calls.push(`tabs:${definition.kind}`);
+          return () => undefined;
+        },
+      },
+    });
+    expect(() => apply(host.ctx)).not.toThrow();
+    expect(calls).toContain("tabs:dsh-compact-cat::pane");
+  });
+
+  it("better-sidebar 存在时只注册它（两条都注册会在导航页出现两个入口）", () => {
     const calls: string[] = [];
     const host = strictContext({
       sidebarRightTabs: {
@@ -127,7 +141,8 @@ describe("客户端服务读取", () => {
       },
     });
     expect(() => apply(host.ctx)).not.toThrow();
-    expect(calls).toContain("tabs:dsh-compact-cat::pane");
-    expect(calls).toContain("better:dsh-compact-cat::better");
+    // better-sidebar 已就绪 ⇒ 只走它，宿主 tab 注册表不再注册（否则导航页两个入口）。
+    expect(calls).toEqual(["better:dsh-compact-cat::better"]);
+    expect(calls).not.toContain("tabs:dsh-compact-cat::pane");
   });
 });

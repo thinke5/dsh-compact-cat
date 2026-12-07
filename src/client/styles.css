@@ -634,6 +634,333 @@ body[data-ds-dark-theme] .cc-root {
   color: var(--cc-danger);
 }
 
+/* ---------- 按轮压缩状态条 ---------- */
+
+/*
+ * 窄宽（360px）下不能换行堆叠：标题与状态标签同一行，说明文字另起一行并允许折行。
+ * 长跳过原因（如 guard 失败带多项校验编号）必须能折行，不能横向溢出。
+ */
+.cc-diag {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 8px;
+  border: 1px solid var(--cc-line);
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-layer-1);
+  min-width: 0;
+}
+
+.cc-diag-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cc-diag-title {
+  font-size: 11px;
+  color: var(--dsw-alias-label-secondary);
+  white-space: nowrap;
+}
+
+.cc-diag-body {
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.cc-diag[data-tone="tripped"] {
+  border-color: var(--cc-danger);
+}
+
+.cc-diag[data-tone="tripped"] .cc-diag-body {
+  color: var(--cc-danger);
+}
+
+.cc-diag-body[data-kind="skip"] {
+  color: var(--dsw-alias-label-secondary);
+}
+
+/* ---------- 详情：策略 tab ---------- */
+
+.cc-policy {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cc-policy-action {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cc-policy-hint {
+  font-size: 10px;
+  color: var(--dsw-alias-label-secondary);
+  overflow-wrap: anywhere;
+}
+
+/* ---------- 插件页配置表单 ---------- */
+
+/*
+ * ⚠️ 插件页**不在** `.cc-root` 里（那是侧栏面板的根元素），所以这里必须自带
+ * CSS 变量：`.cc-root` 上定义的那些在这里取不到，样式会整块失效。
+ *
+ * 布局取向：宿主插件页的容器可以宽到 1800px+，标签与控件如果分列两端，
+ * 中间会留出大片空白、视线要横跨整屏。所以限宽 + 控件紧随说明文字，
+ * 不做卡片、不加装饰 —— 这是一块设置表单，不是一个需要被记住的界面。
+ */
+.cc-config {
+  --cc-config-line: var(--dsw-static-neutral-bluish-150, rgba(128, 128, 128, 0.28));
+  --cc-config-muted: var(--dsw-alias-label-secondary, rgba(128, 128, 128, 0.75));
+  --cc-config-accent: var(--dsw-static-deepseek-500, #4d6bfe);
+  --cc-config-field: 132px;
+  /* 开关滑块：浅色下用纯白，暗色下用宿主的前景色反相。 */
+  --cc-config-thumb: #fff;
+  --cc-config-thumb-shadow: rgba(0, 0, 0, 0.3);
+
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  /* 限宽：再宽的容器里也不让控件飘到天边。 */
+  max-width: 640px;
+  min-width: 0;
+  font-size: 12px;
+  color: inherit;
+}
+
+/* 分组标题：小字 + 下方细线，把「常用」与「高级」分开。 */
+.cc-config h4,
+.cc-config summary {
+  margin: 14px 0 6px;
+  padding-bottom: 5px;
+  border-bottom: 1px solid var(--cc-config-line);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--cc-config-muted);
+}
+
+.cc-config > h4:first-child {
+  margin-top: 2px;
+}
+
+.cc-config summary {
+  cursor: pointer;
+  list-style: none;
+}
+
+.cc-config summary::-webkit-details-marker {
+  display: none;
+}
+
+/* 折叠箭头：用边框画三角，跟随文字色。 */
+.cc-config summary::before {
+  content: "";
+  display: inline-block;
+  width: 0;
+  height: 0;
+  margin-right: 6px;
+  border-top: 4px solid currentColor;
+  border-right: 4px solid transparent;
+  border-left: 4px solid transparent;
+  vertical-align: 1px;
+  transition: transform 120ms ease;
+}
+
+.cc-config details[open] > summary::before {
+  transform: rotate(180deg);
+}
+
+/*
+ * 一行：左列是标签 + 说明（说明在标签下方），右列是控件。
+ * 控件列定宽，右对齐到同一条竖线上 —— 多个输入框的边缘对齐才读得整齐。
+ */
+.cc-config-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) var(--cc-config-field);
+  align-items: start;
+  gap: 1px 16px;
+  padding: 7px 0;
+  min-width: 0;
+}
+
+.cc-config-row + .cc-config-row {
+  border-top: 1px solid color-mix(in srgb, var(--cc-config-line) 45%, transparent);
+}
+
+.cc-config-label {
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.cc-config-hint {
+  grid-column: 1;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--cc-config-muted);
+  overflow-wrap: anywhere;
+}
+
+/* 控件列：统一靠右，checkbox 也占同一列 —— 不再飘在容器最右。 */
+.cc-config-control {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  justify-self: end;
+  align-self: center;
+  width: 100%;
+}
+
+.cc-config-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 5px 8px;
+  border: 1px solid var(--cc-config-line);
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  transition: border-color 120ms ease;
+}
+
+.cc-config-input:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--cc-config-accent) 45%, var(--cc-config-line));
+}
+
+.cc-config-input:focus-visible {
+  outline: 2px solid var(--cc-config-accent);
+  outline-offset: 1px;
+  border-color: transparent;
+}
+
+.cc-config-input:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+/* 数字输入框的微调箭头在窄列里挤占空间，去掉（键盘上下键仍可用）。 */
+.cc-config-input[type="number"]::-webkit-inner-spin-button,
+.cc-config-input[type="number"]::-webkit-outer-spin-button {
+  appearance: none;
+  margin: 0;
+}
+
+.cc-config-input[type="number"] {
+  appearance: textfield;
+}
+
+/*
+ * 开关：checkbox 画成拨动条。语义仍是 checkbox（可键盘操作、可读屏），
+ * 只是把「启用/关闭」这个二元状态画成一眼能懂的样子。
+ */
+.cc-config-switch {
+  position: relative;
+  display: inline-block;
+  width: 34px;
+  height: 20px;
+  flex: none;
+}
+
+.cc-config-switch input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.cc-config-switch-track {
+  position: absolute;
+  inset: 0;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--cc-config-line) 80%, transparent);
+  transition: background-color 140ms ease;
+  pointer-events: none;
+}
+
+.cc-config-switch-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--cc-config-thumb);
+  box-shadow: 0 1px 2px var(--cc-config-thumb-shadow);
+  transition: transform 140ms ease;
+  pointer-events: none;
+}
+
+.cc-config-switch input:checked ~ .cc-config-switch-track {
+  background: var(--cc-config-accent);
+}
+
+.cc-config-switch input:checked ~ .cc-config-switch-thumb {
+  transform: translateX(14px);
+}
+
+.cc-config-switch input:focus-visible ~ .cc-config-switch-track {
+  outline: 2px solid var(--cc-config-accent);
+  outline-offset: 2px;
+}
+
+.cc-config-switch input:disabled ~ .cc-config-switch-track,
+.cc-config-switch input:disabled ~ .cc-config-switch-thumb {
+  opacity: 0.5;
+}
+
+/* 暗色：滑块不能是纯白（会刺眼），换成宿主的中性亮色。 */
+body[data-ds-dark-theme] .cc-config {
+  --cc-config-line: var(--dsw-static-neutral-bluish-800, rgba(128, 128, 128, 0.35));
+  --cc-config-thumb: var(--dsw-static-neutral-bluish-200, #e5e7eb);
+  --cc-config-thumb-shadow: rgba(0, 0, 0, 0.5);
+}
+
+.cc-config .cc-note {
+  margin: 0 0 6px;
+  font-size: 11px;
+  color: var(--cc-config-muted);
+}
+
+/* 窄宽（宿主侧栏只有 360px 时）退成单列：控件跟在说明下方。 */
+@media (max-width: 520px) {
+  .cc-config-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .cc-config-control {
+    grid-column: 1;
+    grid-row: auto;
+    justify-self: start;
+    width: auto;
+    margin-top: 4px;
+  }
+
+  .cc-config-input {
+    width: var(--cc-config-field);
+    text-align: left;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cc-config summary::before,
+  .cc-config-input,
+  .cc-config-switch-track,
+  .cc-config-switch-thumb {
+    transition: none;
+  }
+}
+
 /* ---------- 密度与动效 ---------- */
 
 [data-density="comfort"] .cc-row {

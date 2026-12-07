@@ -68,12 +68,12 @@ function optionalBool(bag: Bag, key: string, path: string): void {
     fail(path, `应为布尔或缺省，实际是 ${describe(value)}`);
 }
 
-/** 处理结果只有摘与删两种；其它值说明服务端与客户端的契约对不上。 */
+/** 处理结果有摘、删、已恢复三种；其它值说明服务端与客户端的契约对不上。 */
 function optionalFate(bag: Bag, key: string, path: string): void {
   const value = bag[key];
   if (value === undefined) return;
-  if (value !== "extract" && value !== "prune")
-    fail(path, `应为 "extract" 或 "prune"，实际是 ${describe(value)}`);
+  if (value !== "extract" && value !== "prune" && value !== "restored")
+    fail(path, `应为 "extract"、"prune" 或 "restored"，实际是 ${describe(value)}`);
 }
 
 function list(bag: Bag, key: string, path: string): unknown[] {

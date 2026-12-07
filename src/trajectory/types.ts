@@ -32,10 +32,14 @@ export interface ShadowedSegment {
 }
 
 /**
- * 一段被压缩掉的原文最终是怎么处理的：摘录（`extract`）还是直接剪掉（`prune`）。
+ * 一段被压缩掉的原文最终是怎么处理的：摘录（`extract`）、直接剪掉（`prune`），
+ * 还是已经恢复回原文（`restored`）。
+ *
+ * `restored` 必须单列：恢复也是一次 replace，"后写为准"会把恢复后的节点仍标成
+ * `prune`，界面上就成了"原文已删除"，而它其实已经回来了。
  * 与 `events.ts` 的 `Fate` 同义，这里再声明一次是为了不让领域类型依赖事件解析层。
  */
-export type ItemFate = "extract" | "prune";
+export type ItemFate = "extract" | "prune" | "restored";
 
 export interface ContextItem {
   /** 同一父调用下唯一；子调用必须带父调用前缀。 */
@@ -123,10 +127,20 @@ export interface TrajectorySnapshot {
 /**
  * 策略判定。
  *
- * 一期只有 `defer`（未覆盖）；`keep` 是二期才会产出的动作，先留在类型里，
- * 让"判定要么保留要么延后"这件事在类型上可表达。
+ * 一期只有 `keep` / `defer`；二期补上策略层真正产出的动作。
+ * **只加二期真正产出的动作**：`reinject` / `diff` / `summarize` 不进类型
+ * （对应范围已砍；类型蔓延是范围膨胀的早期信号）。
+ *
+ * 与 `src/policy/index.ts` 的 `Decision` **同形**——投影层不依赖策略层，
+ * 所以这里再声明一次。两者必须保持一致，由 `tests/policy/decision-parity.test.ts`
+ * 在类型层面长期守住（M2/M4 各漂移过一次，都是被这条测试抓到的）。
  */
-export type Decision = { action: "keep"; reason: string } | { action: "defer"; reason: string };
+export type Decision =
+  | { action: "keep"; reason: string }
+  | { action: "placeholder"; content: unknown[]; reason: string }
+  | { action: "drop"; reason: string }
+  | { action: "seal"; text: string; reason: string }
+  | { action: "defer"; reason: string };
 
 export interface ItemDecision {
   policy: string;

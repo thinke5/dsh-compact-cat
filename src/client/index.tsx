@@ -4,9 +4,16 @@ import { TabErrorBoundary } from "./TrajectoryView.js";
 import { optionalService } from "./services.js";
 import { dictFor } from "./i18n.js";
 import { en, zh } from "./locales.js";
+import { NAMESPACE, PACKAGE_NAME } from "./constants.js";
+import {
+  BUNDLE_CONFIG_KEY,
+  CONFIG_NS,
+  createSettingsPage,
+  type ConfigForms,
+} from "./config-page.js";
+import { ensureStyle } from "./style.js";
+export { NAMESPACE, PACKAGE_NAME };
 
-export const NAMESPACE = "compact-cat";
-export const PACKAGE_NAME = "dsh-compact-cat";
 /** tab 类型的实现身份，同时也是 `sidebar.right.pane.tab` 里内容注册的键。 */
 export const TAB_ID = PACKAGE_NAME;
 /**
@@ -65,6 +72,8 @@ export interface ClientContext {
         locale?: string;
         order?: number;
         label?: () => string;
+        /** 宿主在挂载时注入的额外 props（hooks / actions 等）。 */
+        inject?: () => Record<string, unknown>;
       },
       component: ComponentType<SlotProps>,
     ): Disposable;
@@ -221,12 +230,37 @@ function withService(
   register: (scoped: ClientContext) => void | Disposable,
   label: string,
 ): void {
+  // 注册失败必须是可见的：静默失败表现为"界面上什么都没有"，无从排查。
+  const guarded = (scoped: ClientContext): void | Disposable => {
+    try {
+      return register(scoped);
+    } catch (error) {
+      report(ctx, `${label} 注册失败：${error instanceof Error ? error.message : String(error)}`);
+      return undefined;
+    }
+  };
   if (typeof ctx.inject === "function") {
-    ctx.effect(() => ctx.inject?.(services, register), label);
+    ctx.effect(() => {
+      try {
+        return ctx.inject?.(services, guarded);
+      } catch (error) {
+        report(ctx, `${label} 注入失败：${error instanceof Error ? error.message : String(error)}`);
+        return undefined;
+      }
+    }, label);
     return;
   }
-  const dispose = register(ctx);
+  const dispose = guarded(ctx);
   ctx.effect(() => dispose, label);
+}
+
+/** 客户端侧诊断：进 console（宿主图形界面看不到终端，但浏览器控制台可查）。 */
+function report(ctx: ClientContext, message: string): void {
+  try {
+    console.warn(`[compact-cat] ${message}`);
+  } catch {
+    // 没有 console 时无处可报，不影响主流程。
+  }
 }
 
 /** 能力面一律用 `unknown` + 局部守卫读取，不做 `as ClientContext & {...}` 双重断言。 */
@@ -265,11 +299,16 @@ function registerTabType(ctx: ClientContext): void {
 }
 
 /**
- * 装了 dsh-better-sidebar 时，再在它的 tab 体系里注册一份。
- * 两条入口路径都注册：哪条先就绪不确定（better-sidebar 常比本插件晚出现），
- * 只按“对方是否已就绪”择一，会让入口在时序变化时整条消失。
+ * 装了 dsh-better-sidebar 时，在它的 tab 体系里注册一份。
  *
- * 两条路径必须用**不同**的 kind：better-sidebar 会给每个 descriptor 用
+ * ⚠️ **与宿主 tab 注册表互斥，不是"两条都注册"**：早期注释说两条都注册是为了
+ * 防时序（better-sidebar 常比本插件晚就绪），但实测结果是**侧栏出现两个入口**
+ * —— 宿主 tab 的 guide 卡片与 better-sidebar 的 tab 卡片同时出现在导航页。
+ *
+ * 现在的做法：`betterSidebar` 服务存在时**只**走它（它已经把宿主 tab 类型的
+ * guide 转成自己的卡片，再注册宿主 tab 会重复）；服务不存在时才回退宿主注册表。
+ *
+ * 两条路径仍用**不同**的 kind：better-sidebar 会给每个 descriptor 用
  * `kind: descriptor.id` 再注册一个原生 tab 类型，如果它和我们宿主侧的 kind
  * 相同，第二个 `extension` 会被宿主注册表拒绝（`tab kind "…" is already
  * registered`）。descriptor 的 id 换成 better 专用值，它认领的 kind 也就跟着分开。
@@ -296,10 +335,85 @@ function registerBetterSidebar(ctx: ClientContext): void {
   );
 }
 
+/**
+ * 登记插件页的配置表单。
+ *
+ * 宿主插件页**没有** schema 自动表单渲染器（`describe()` 产出数据但没人画），
+ * 必须自己往 `plugins.row.config` 注册自绘组件。slot key 是 `<包名>#<行 id>`，
+ * 写错就静默不出「配置」按钮。
+ *
+ * `configForms` 与 primitives 都是可选能力：宿主没提供时安静地不注册，
+ * 其余功能（轨迹侧栏、压缩）不受影响。
+ */
+function registerConfigPage(ctx: ClientContext): void {
+  // ⚠️ 用**属性访问**读 configForms（dsh-context 的做法），不能用 `ctx.get()`：
+  // `ctx.inject([...])` 的回调收到的是 scoped ctx，`get()` 在这里取不到该服务。
+  withService(
+    ctx,
+    ["configForms"],
+    (scoped) => {
+      const forms = (scoped as { configForms?: ConfigForms }).configForms;
+      if (
+        forms === undefined ||
+        typeof forms.get !== "function" ||
+        typeof forms.whileServed !== "function"
+      ) {
+        report(ctx, "configForms 不可用（属性访问拿不到或形状不对），配置页未注册");
+        return;
+      }
+      // 不依赖 primitives：实测 `globalThis.require` 在宿主客户端包里取不到它。
+      // 直接用 scope（getSnapshot / subscribe / set）自绘控件。
+      const scope = forms.get(CONFIG_NS);
+      if (typeof scope?.getSnapshot !== "function" || typeof scope?.set !== "function") {
+        report(ctx, "configForms.get() 返回的 scope 形状不对，配置页未注册");
+        return;
+      }
+      // 插件页不在 `.cc-root` 里：样式必须在这里单独注入，否则整块失效。
+      ensureStyle();
+      const Page = createSettingsPage(scope);
+      // ⚠️ 必须包在 `whileServed` 里：它调 `mirror.ensure()`（没有它 scope 拿不到
+      // 宿主 describe() 的快照），并保证只在宿主确实服务本 ns 时才注册 slot。
+      const dispose = forms.whileServed([CONFIG_NS], () =>
+        ctx.slots.inject("plugins.bundle.config", () =>
+          ctx.slots.register(
+            {
+              name: "plugins.bundle.config",
+              // key 必须是包名（宿主的 configured = ledger.bundles.has(pkg.name)）。
+              key: BUNDLE_CONFIG_KEY,
+              locale: NAMESPACE,
+            },
+            Page as ComponentType<SlotProps>,
+          ),
+        ),
+      );
+      report(ctx, `配置页已挂载到 plugins.bundle.config（key=${BUNDLE_CONFIG_KEY}）`);
+      return typeof dispose === "function" ? (dispose as Disposable) : undefined;
+    },
+    "compact-cat: config page",
+  );
+}
+
 export function apply(ctx: ClientContext): void {
   ctx.effect(() => ctx.locale.register(NAMESPACE, { zh, en }), "compact-cat: dictionaries");
-  registerTabType(ctx);
-  registerBetterSidebar(ctx);
+  // better-sidebar 存在时只走它那条：两条都注册会在导航页出现两个入口。
+  withService(
+    ctx,
+    ["betterSidebar"],
+    (scoped) => {
+      const better = optionalService<BetterSidebarFace>(scoped, "betterSidebar");
+      const hasBetter = hasRegister<BetterSidebarFace>(better, "registerTab");
+      report(
+        ctx,
+        hasBetter
+          ? "检测到 dsh-better-sidebar：只注册它的 tab（避免导航页出现两个入口）"
+          : "没有 dsh-better-sidebar：回退宿主 tab 注册表",
+      );
+      if (hasBetter) registerBetterSidebar(ctx);
+      else registerTabType(ctx);
+    },
+    "compact-cat: sidebar entry",
+  );
+  registerConfigPage(ctx);
   ctx.effect(
     () =>
       ctx.slots.inject("sidebar.right.pane.tab", () =>

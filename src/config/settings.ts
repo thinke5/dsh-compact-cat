@@ -45,6 +45,15 @@ export function pluginConfig(config: ConfigSource = {}): PluginConfig {
     takeoverPresets: flag(config?.takeoverPresets, PLUGIN_DEFAULTS.takeoverPresets),
     inspectorEnabled: flag(config?.inspectorEnabled, PLUGIN_DEFAULTS.inspectorEnabled),
     recentTurns: count(config?.recentTurns, PLUGIN_DEFAULTS.recentTurns),
+
+    compactionEnabled: flag(config?.compactionEnabled, PLUGIN_DEFAULTS.compactionEnabled),
+    keepRecentTurns: count(config?.keepRecentTurns, PLUGIN_DEFAULTS.keepRecentTurns),
+    // minTokens / minGainTokens / maxEditsPerPass 允许 0（0 = 不设下限），
+    // 所以不能用 count()（它把 < 1 当非法）。
+    minTokens: amount(config?.minTokens, PLUGIN_DEFAULTS.minTokens),
+    minGainTokens: amount(config?.minGainTokens, PLUGIN_DEFAULTS.minGainTokens),
+    maxEditsPerPass: amount(config?.maxEditsPerPass, PLUGIN_DEFAULTS.maxEditsPerPass),
+    ledgerDir: text(config?.ledgerDir, PLUGIN_DEFAULTS.ledgerDir),
   };
 }
 
@@ -52,6 +61,18 @@ function count(value: unknown, fallback: number): number {
   const current = plain(value);
   if (typeof current !== "number" || !Number.isFinite(current) || current < 1) return fallback;
   return Math.floor(current);
+}
+
+/** 非负数量：0 合法（表示"不设下限"），负数与非法值回退默认。 */
+function amount(value: unknown, fallback: number): number {
+  const current = plain(value);
+  if (typeof current !== "number" || !Number.isFinite(current) || current < 0) return fallback;
+  return Math.floor(current);
+}
+
+function text(value: unknown, fallback: string): string {
+  const current = plain(value);
+  return typeof current === "string" ? current : fallback;
 }
 
 function flag(value: unknown, fallback: boolean): boolean {

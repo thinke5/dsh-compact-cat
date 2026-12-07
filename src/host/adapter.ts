@@ -9,6 +9,40 @@ export const loadCompactionBasic = (): Promise<any> => import("@deepseek-ai/dsh-
 /** 官方设置界面读的是 schemastery schema，构造器同样从这里取。 */
 export const loadSchema = (): Promise<any> => import("@deepseek-ai/schemastery");
 
+/**
+ * `ctx.tools.register(definition)` 接受的定义形状。
+ *
+ * ⚠️ **不能 import `@deepseek-ai/dsh-tools`**：它不是本插件的依赖，宿主也不把它放进
+ * 插件运行时的可解析范围——实测注册时直接报
+ * `Cannot find package '@deepseek-ai/dsh-tools' imported from …`。
+ *
+ * `register` 只需要**普通对象**：`{ name, description, parameters,
+ * output: { schema, render }, execute }`（`dsh-tools/src/index.ts` L128–153
+ * 只校验 `output.render` 是函数、`output.schema` 合法、`timeoutMs` 为正）。
+ * `defineTool` 只是类型辅助，运行时不需要。
+ */
+export interface ToolDefinitionLike {
+  name: string;
+  description: string;
+  parameters: unknown;
+  output: { schema: unknown; render(args: unknown, value: never): unknown };
+  deferLoading?: true;
+  timeoutMs?: number;
+  execute(args: never, exec: unknown): Promise<unknown>;
+}
+
+/**
+ * 读取 `ctx.tools`（工具注册服务）。
+ *
+ * 必须走 `ctx.get`：宿主只为 `static inject` 里声明过的服务挂访问器，
+ * `tools` 不在本插件的注入清单里，`ctx.tools` 会抛
+ * `cannot get property "tools" without inject`。
+ */
+export function toolsOf(ctx: any): any {
+  const tools = optionalService(ctx, "tools");
+  return tools && typeof tools.register === "function" ? tools : undefined;
+}
+
 /** 会话事件与序号类型。 */
 export type { Session, SessionEvent, SessionSeq } from "@deepseek-ai/dsh-session";
 import type { Session } from "@deepseek-ai/dsh-session";
