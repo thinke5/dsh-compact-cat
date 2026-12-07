@@ -83,8 +83,41 @@ describe("上下文树投影", () => {
     expect(snapshot.compactions).toBe(2);
   });
 
-  it("宿主压缩的 shadowedRange 会遮蔽原文，并从本轮累计里扣除", () => {
+  it("处理结果落到条目上：调用与结果各自记摘 / 删", () => {
     const events = loadFixture();
+    const call = events.find((event) => event.type === "tool/call")!;
+    const result = events.find((event) => event.type === "tool/result" && event.seq > call.seq)!;
+    const prune = (startSeq: number, endSeq: number, seq: number): RawEvent =>
+      ({
+        type: "compaction/prune",
+        seq,
+        data: { turn: 1, shadowedRange: { start: startSeq, end: endSeq } },
+      }) as unknown as RawEvent;
+    // 只剪结果：调用仍可见，结果那一侧记删。
+    const resultOnly = projectTrajectory([...events, prune(result.seq, result.seq, 9800)]);
+    const item = resultOnly.turns
+      .flatMap((turn) => turn.items)
+      .find((entry) => entry.ref.seq === call.seq);
+    expect(item?.visible).toBe(true);
+    expect(item?.fate).toBeUndefined();
+    expect(item?.resultFate).toBe("prune");
+    // 整段剪掉：调用自己也记删。
+    const both = projectTrajectory([...events, prune(call.seq, result.seq, 9801)]);
+    const whole = both.turns
+      .flatMap((turn) => turn.items)
+      .find((entry) => entry.ref.seq === call.seq);
+    expect(whole?.visible).toBe(false);
+    expect(whole?.fate).toBe("prune");
+    expect(whole?.resultFate).toBe("prune");
+    // 没被压缩的调用两边都不记，界面据此标“留”。
+    const plain = projectTrajectory(events).turns
+      .flatMap((turn) => turn.items)
+      .find((entry) => entry.ref.seq === call.seq);
+    expect(plain?.fate).toBeUndefined();
+    expect(plain?.resultFate).toBeUndefined();
+  });
+
+  it("宿主压缩的 shadowedRange 会遮蔽原文，并从本轮累计里扣除", () => {    const events = loadFixture();
     const call = events.find((event) => event.type === "tool/call")!;
     const result = events.find((event) => event.type === "tool/result" && event.seq > call.seq)!;
     const plain = projectTrajectory(events);

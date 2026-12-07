@@ -31,6 +31,12 @@ export interface ShadowedSegment {
   isError: boolean;
 }
 
+/**
+ * 一段被压缩掉的原文最终是怎么处理的：摘录（`extract`）还是直接剪掉（`prune`）。
+ * 与 `events.ts` 的 `Fate` 同义，这里再声明一次是为了不让领域类型依赖事件解析层。
+ */
+export type ItemFate = "extract" | "prune";
+
 export interface ContextItem {
   /** 同一父调用下唯一；子调用必须带父调用前缀。 */
   id: string;
@@ -51,6 +57,10 @@ export interface ContextItem {
   shadowed?: ShadowedSegment[];
   /** 调用类条目：结果被替换后保存被遮蔽的那一段。 */
   resultShadowed?: ShadowedSegment;
+  /** 调用本身被压缩掉时的处理结果；未被压缩则缺省。 */
+  fate?: ItemFate;
+  /** 结果被压缩掉时的处理结果（调用本身仍可见）；未被压缩则缺省。 */
+  resultFate?: ItemFate;
   /** 命中的策略与判定；一期恒为 noop/keep → defer。 */
   policy?: ItemDecision;
   children: ContextItem[];

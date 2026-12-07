@@ -122,6 +122,46 @@ export function isCompaction(event: RawEvent): boolean {
   return (COMPACTION_EVENTS as readonly string[]).includes(event.type);
 }
 
+/**
+ * 一条被压缩掉的原文最终是怎么处理的。
+ *
+ * - `extract`：被 `compaction/summary` 摘录，原文从上下文里换成一段摘录；
+ * - `prune`：被 `compaction/prune` 直接剪掉，原文不再占上下文。
+ *
+ * 两者在界面上的后果不同（摘还能在摘录里看到痕迹，删是彻底没了），所以要分开标注。
+ */
+export type Fate = "extract" | "prune";
+
+/** 写压缩事件时“摘”与“删”的区分：`compaction/prune` 是删，其余（summary）都是摘。 */
+function fateOf(event: RawEvent): Fate {
+  return event.type === "compaction/prune" ? "prune" : "extract";
+}
+
+/**
+ * 每个被压缩掉的事件 seq 最终的处理结果。
+ *
+ * 真实会话里 prune 与 summary 的区间会重叠：先 prune 掉一批结果，后面一次大 summary
+ * 又把整段盖住。这时以**后写的那次**（seq 更大）为准，先写的不能算数——否则同一条
+ * 原文会被标成它最后一次压缩之前的状态。
+ *
+ * 没有对应 compaction 事件的旧数据（区间只写在 replace 的 surfaceOp 上）按摘处理：
+ * 从模型可见视图里消失且不留摘录痕迹的写法宿主已经不再产出。
+ */
+export function fatesOf(events: readonly RawEvent[]): Map<number, Fate> {
+  const fates = new Map<number, { fate: Fate; at: number }>();
+  for (const event of events) {
+    if (!isCompaction(event) && !isReplace(event)) continue;
+    const range = shadowRangeOf(event);
+    if (range === undefined) continue;
+    const fate = fateOf(event);
+    for (let seq = range.start; seq <= range.end; seq += 1) {
+      const known = fates.get(seq);
+      if (known === undefined || known.at < event.seq) fates.set(seq, { fate, at: event.seq });
+    }
+  }
+  return new Map([...fates].map(([seq, entry]) => [seq, entry.fate]));
+}
+
 export function surfaceOf(event: RawEvent): SurfaceFields {
   return { surfaceOp: event.surfaceOp, sourceEventSeqs: event.sourceEventSeqs };
 }

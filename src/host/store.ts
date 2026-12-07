@@ -21,6 +21,8 @@ export interface SourceOptions {
 /** 宿主会话的最小读面：只关心事件快照，取数不依赖宿主的其它方法。 */
 export interface SessionLike {
   snapshotEvents(): readonly unknown[];
+  /** 会话头（第一条 `session` 事件），工作区根目录 `cwd` 从这里读。 */
+  header?: { cwd?: string };
 }
 
 /** 宿主上下文上读取会话与计量的最小面。 */
@@ -112,6 +114,8 @@ export function createStore(ctx: HostCtx, options: SourceOptions): Store {
       const snapshot = projectTrajectory(toRawEvents(session), {
         recentTurns: recentTurns ?? options.recentTurns,
         meter: meterMap(ctx, session),
+        // 读不到就按"没有工作区"处理：路径原样显示，比显示成半截路径安全。
+        cwd: session.header?.cwd,
       });
       return { ...snapshot, session: { ...snapshot.session, id: sessionId } };
     },

@@ -12,9 +12,10 @@ import type { ContextItem, DetailView, TrajectorySnapshot } from "../trajectory/
 import { fetchDetail, fetchSnapshot } from "./api.js";
 import { DOCK_DEFAULT, Icon, SplitHandle } from "./chrome.js";
 import { detailHead } from "./detail-label.js";
+import { DEFAULT_DETAIL_TAB, DETAIL_TABS, type DetailTab } from "./detail-tabs.js";
 import { isEmptyPair, resultPairOf, type ResultSection } from "./result-pair.js";
 import { DETAIL_MEASURE_KEY, currentLang, measureKey, translatorFor } from "./i18n.js";
-import { barWidth, flattenItems, itemTokens, maxItemTokens, tagText, tintOf } from "./items.js";
+import { barWidth, fateMark, fateTitleKey, flattenItems, itemTokens, maxItemTokens, signatureOf, tagText, tintOf } from "./items.js";
 import {
   PAGE,
   POLL_INTERVAL,
@@ -102,6 +103,8 @@ function Row({ item, depth, max, selected, expanded, onToggle, onSelect, t }: Ro
   // 分子分母共用 `itemTokens`：行内数字与条长归一化必须是同一个口径。
   const tokens = itemTokens(item);
   const tag = tagText(item);
+  // 只给调用 / 子调用标处理结果：其它条目本来就不会被压缩策略处理，标"留"是噪音。
+  const fate = item.kind === "call" || item.kind === "sub" ? fateMark(item) : undefined;
   return (
     <div
       className="cc-row"
@@ -153,9 +156,14 @@ function Row({ item, depth, max, selected, expanded, onToggle, onSelect, t }: Ro
           {collapsible ? (expanded ? "▾" : "▸") : ""}
         </span>
         <span className="cc-dot" />
+        {fate !== undefined ? (
+          <span className="cc-fate" data-fate={fate} title={t(fateTitleKey(fate))}>
+            {fate}
+          </span>
+        ) : null}
         {tag !== undefined ? <span className="cc-tag">{tag}</span> : null}
         <span className="cc-label" title={item.label}>
-          {item.label}
+          {signatureOf(item)}
         </span>
         <Badges item={item} t={t} />
       </div>
@@ -245,17 +253,11 @@ function DetailBody({
   t: Translator;
   item?: ContextItem;
 }) {
-  const [tab, setTab] = useState("detail");
-  const tabs: [string, LocaleKey][] = [
-    ["detail", "detail.tab.detail"],
-    ["args", "detail.tab.args"],
-    ["raw", "detail.tab.raw"],
-    ["result", "detail.tab.result"],
-  ];
+  const [tab, setTab] = useState<DetailTab>(DEFAULT_DETAIL_TAB);
   return (
     <>
       <div className="cc-tabs">
-        {tabs.map(([key, label]) => (
+        {DETAIL_TABS.map(([key, label]) => (
           <button
             key={key}
             type="button"

@@ -86,6 +86,58 @@ describe("store 的会话读取", () => {
     expect(store.has("s1")).toBe(false);
     expect(store.snapshot("s1")).toBeUndefined();
   });
+  it("从会话头读工作区根目录，行首签名去掉该前缀", () => {
+    const cwd = "/Users/xinge/Documents/code/github/thinke5/dsh-compact-cat";
+    const store = createStore(
+      {
+        sessions: {
+          get: () => ({
+            header: { cwd },
+            snapshotEvents: () => [
+              {
+                type: "tool/call",
+                seq: 1,
+                data: {
+                  turn: 1,
+                  callId: "c1",
+                  name: "read",
+                  arguments: JSON.stringify({ file_path: `${cwd}/tests/host/store.test.ts` }),
+                },
+              },
+            ],
+          }),
+        },
+      },
+      { recentTurns: 20 },
+    );
+    const item = store.snapshot("s1")?.turns[0]?.items[0];
+    expect(item?.label).toBe("read tests/host/store.test.ts");
+  });
+
+  it("没有会话头时路径原样显示，不猜工作区", () => {
+    const store = createStore(
+      {
+        sessions: {
+          get: () => ({
+            snapshotEvents: () => [
+              {
+                type: "tool/call",
+                seq: 1,
+                data: {
+                  turn: 1,
+                  callId: "c1",
+                  name: "read",
+                  arguments: JSON.stringify({ file_path: "/abs/a.ts" }),
+                },
+              },
+            ],
+          }),
+        },
+      },
+      { recentTurns: 20 },
+    );
+    expect(store.snapshot("s1")?.turns[0]?.items[0]?.label).toBe("read /abs/a.ts");
+  });
 });
 
 describe("store 的事件边界", () => {

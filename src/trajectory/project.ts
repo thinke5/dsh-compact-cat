@@ -17,7 +17,9 @@ import {
   isReplace,
   shadowRangeOf,
   isCompaction,
+  fatesOf,
   data,
+  type Fate,
   type RawEvent,
   type RawMessage,
 } from "./events.js";
@@ -38,6 +40,11 @@ export interface ProjectOptions {
   recentTurns?: number;
   /** 每条消息的宿主计量（事件 seq → token），有则替代估算。 */
   meter?: ReadonlyMap<number, number>;
+  /**
+   * 工作区根目录：行首签名里的绝对路径去掉这个前缀。
+   * 不传时路径原样显示。
+   */
+  cwd?: string;
 }
 
 const SURFACE_TYPES = new Set([
@@ -205,8 +212,26 @@ function callArguments(event: RawEvent): string {
   return args === undefined ? "" : JSON.stringify(args);
 }
 
+/**
+ * 去掉工作区前缀：`read` / `edit` 这类工具的参数是绝对路径，
+ * 一行里最占地方的就是它，而工作区前缀对看列表的人没有信息量。
+ *
+ * 只剥「工作区根 + 分隔符」这一种前缀，且要求剩下非空；工作区外的路径、
+ * 只是前缀相同但不在其下的路径（`…-cat-2`）一律原样保留。
+ */
+export function shortenPath(path: string, cwd: string | undefined): string {
+  if (cwd === undefined || cwd.length === 0) return path;
+  const root = cwd.endsWith("/") ? cwd.slice(0, -1) : cwd;
+  if (root.length === 0) return path;
+  if (path === root) return ".";
+  const prefix = `${root}/`;
+  if (!path.startsWith(prefix)) return path;
+  const rest = path.slice(prefix.length);
+  return rest.length > 0 ? rest : path;
+}
+
 /** 从调用参数里取出一行签名：run_code 用 description，其余用路径或命令。 */
-function describeCall(tool: string, args: string): string {
+function describeCall(tool: string, args: string, cwd: string | undefined): string {
   let parsed: Record<string, unknown> | undefined;
   try {
     const value: unknown = JSON.parse(args);
@@ -218,18 +243,19 @@ function describeCall(tool: string, args: string): string {
     const value = parsed?.[key];
     return typeof value === "string" && value.length > 0 ? value : undefined;
   };
+  // 路径类的键才缩写：`command` / `pattern` / `description` 里的斜杠不是路径。
+  const path = pick("file_path") ?? pick("path");
   return (
     pick("description") ??
-    pick("file_path") ??
-    pick("path") ??
+    (path === undefined ? undefined : shortenPath(path, cwd)) ??
     pick("command") ??
     pick("pattern") ??
     tool
   );
 }
 
-function labelOf(tool: string, args: string): string {
-  const described = describeCall(tool, args);
+function labelOf(tool: string, args: string, cwd: string | undefined): string {
+  const described = describeCall(tool, args, cwd);
   return described === tool ? tool : `${tool} ${described}`;
 }
 
@@ -254,7 +280,11 @@ function injectLabel(event: RawEvent, text: string): { kind: string; label: stri
 interface BuildState {
   events: readonly RawEvent[];
   replaced: Set<number>;
+  /** 每个被压缩掉的 seq 最终的处理结果（摘 / 删），按最后写下的那次压缩算。 */
+  fates: Map<number, Fate>;
   meter: ProjectOptions["meter"];
+  /** 工作区根目录：签名里的绝对路径去掉这个前缀。 */
+  cwd: string | undefined;
   calls: Map<string, CallState>;
   turns: Map<number, TurnState>;
   order: number[];
@@ -334,6 +364,7 @@ function attachMessage(state: BuildState, event: RawEvent, turn: TurnState): voi
           tokens,
           isError: message?.isError === true,
         };
+        parent.item.resultFate = state.fates.get(event.seq);
       }
     }
     return;
@@ -373,12 +404,15 @@ function attachCall(state: BuildState, event: RawEvent, turn: TurnState): void {
     ref: { seq: event.seq, callId },
     kind: "call",
     tool,
-    label: labelOf(tool, args),
+    label: labelOf(tool, args, state.cwd),
     visible: !state.replaced.has(event.seq),
     tokens: tokensOf(event, state.meter),
     children: [],
   };
-  if (!item.visible) item.shadowed = [{ ref: item.ref, tokens: item.tokens, isError: false }];
+  if (!item.visible) {
+    item.shadowed = [{ ref: item.ref, tokens: item.tokens, isError: false }];
+    item.fate = state.fates.get(event.seq);
+  }
   const record: CallState = { item, turn: turn.turn, children: new Map() };
   state.calls.set(callId, record);
   state.calls_count += 1;
@@ -399,14 +433,16 @@ function attachSub(state: BuildState, event: RawEvent, turn: TurnState): void {
     ref: { seq: event.seq, callId: placement.callId, subCallId },
     kind: "sub",
     tool,
-    label: labelOf(tool, args),
+    label: labelOf(tool, args, state.cwd),
     visible: !state.replaced.has(event.seq),
     tokens: tokensOf(event, state.meter),
     isError: payload.isError === true,
     children: [],
   };
-  if (!child.visible)
+  if (!child.visible) {
     child.shadowed = [{ ref: child.ref, tokens: child.tokens, isError: child.isError === true }];
+    child.fate = state.fates.get(event.seq);
+  }
   parent.children.set(subCallId, child);
   parent.item.children.push(child);
   state.subs_count += 1;
@@ -567,7 +603,9 @@ export function projectTrajectory(
   const state: BuildState = {
     events,
     replaced: replacedSeqs(events),
+    fates: fatesOf(events),
     meter: options.meter,
+    cwd: options.cwd,
     calls: new Map(),
     turns: new Map(),
     order: [],

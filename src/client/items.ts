@@ -6,6 +6,7 @@
  * 读了它会让行内数字与归一化分母随契约变化而漂移。
  */
 import type { ContextItem } from "../trajectory/types.js";
+import type { LocaleKey } from "./locales.js";
 
 /** 条长上限（px）。 */
 export const BAR_MAX = 52;
@@ -65,4 +66,52 @@ export function tintOf(item: ContextItem): Tint {
 export function tagText(item: ContextItem): string | undefined {
   if (item.kind === "inject" || item.kind === "call" || item.kind === "sub") return item.tool;
   return undefined;
+}
+
+/**
+ * 行首签名：把 `label` 里与标签重复的工具名前缀剥掉。
+ *
+ * 服务端的 `labelOf` 产出 `read /path/a.ts`（工具名 + 描述），而行首已经有了一个
+ * `read` 标签，不剥的话同一行会出现两遍工具名。只剥"工具名 + 空白"这一种前缀：
+ * 剥完为空（签名就是工具名本身）或工具名只是子串（`reading /a`）时保留原文。
+ *
+ * 注入类的标签是 `agent-instructions` 这类注入名，而签名是"时间上下文"这类人话，
+ * 两者本来就不同，原样保留。
+ */
+export function signatureOf(item: ContextItem): string {
+  if (item.kind !== "call" && item.kind !== "sub") return item.label;
+  const tool = item.tool;
+  if (tool === undefined || tool.length === 0) return item.label;
+  const prefix = `${tool} `;
+  if (!item.label.startsWith(prefix)) return item.label;
+  const rest = item.label.slice(prefix.length).trimStart();
+  return rest.length > 0 ? rest : item.label;
+}
+
+/**
+ * 处理结果的单字标记：留 / 摘 / 删。
+ *
+ * 单字是为了在一行里挤得下：行首已经有工具名与签名，再长就挤掉签名了。
+ * 调用本身与它的结果可能被分开处理（调用还在、结果被剪掉），此时按更"重"的那一侧标：
+ * 删 > 摘 > 留。
+ */
+export type FateMark = "留" | "摘" | "删";
+
+const FATE_RANK: Record<ContextItem["fate"] & string, number> = { extract: 1, prune: 2 };
+
+const FATE_TITLE_KEYS = {
+  留: "fate.keep",
+  摘: "fate.extract",
+  删: "fate.prune",
+} as const satisfies Record<FateMark, LocaleKey>;
+
+export function fateMark(item: ContextItem): FateMark {
+  const own = item.fate === undefined ? 0 : FATE_RANK[item.fate];
+  const result = item.resultFate === undefined ? 0 : FATE_RANK[item.resultFate];
+  return (["留", "摘", "删"] as const)[Math.max(own, result)] ?? "留";
+}
+
+/** 标记对应的悬停说明文案键；标记本身是单字，说清含义只能靠 title。 */
+export function fateTitleKey(mark: FateMark): LocaleKey {
+  return FATE_TITLE_KEYS[mark];
 }

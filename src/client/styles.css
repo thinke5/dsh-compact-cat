@@ -26,6 +26,8 @@
   --cc-line-subtle: var(--dsw-static-neutral-bluish-100);
   --cc-accent: var(--dsw-static-deepseek-500);
   --cc-danger: rgb(180, 35, 24);
+  /* “摘”用琥珀色：与圆点的蓝（调用色）、报错色（红）、中性灰都拉得开，三档一眼能分。 */
+  --cc-fate-extract: var(--dsw-static-amber-600);
   --cc-color-user: var(--dsw-static-deepseek-500);
   --cc-color-inject: rgb(164, 98, 11);
   --cc-color-assistant: var(--dsw-static-neutral-bluish-700);
@@ -46,6 +48,7 @@ body[data-ds-dark-theme] .cc-root {
   --cc-line-subtle: var(--dsw-static-neutral-bluish-850);
   --cc-accent: var(--dsw-static-deepseek-400);
   --cc-danger: rgb(255, 138, 128);
+  --cc-fate-extract: var(--dsw-static-amber-400);
   --cc-color-user: var(--dsw-static-deepseek-400);
   --cc-color-inject: rgb(232, 165, 71);
   --cc-color-assistant: var(--dsw-static-neutral-bluish-300);
@@ -326,16 +329,56 @@ body[data-ds-dark-theme] .cc-root {
   min-width: 0;
 }
 
-/* 行首的工具名 / 注入名：等宽小字，不是徽标。 */
+/*
+ * 行首的工具名 / 注入名：等宽小字，包成标签的样子。
+ * 与 `.cc-badge` 的区别：徽标是胶囊 + 描边，工具名是方角 + 底色，两种一眼能分开。
+ */
 .cc-tag {
   flex: none;
   font-family: var(--dsh-font-mono, ui-monospace, monospace);
   font-size: 10px;
+  line-height: 15px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--dsw-alias-bg-layer-3);
   color: var(--dsw-alias-label-secondary);
   max-width: 30%;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/*
+ * 处理结果标记：留 / 摘 / 删，单字放在工具名之前。
+ * 三档各有自己的色相与描边，靠颜色就能分清，不必读字：
+ * - 留：中性灰描边 + 面板底色，常态，不抢视线；
+ * - 摘：琥珀色，原文压成摘录、仍可读回；
+ * - 删：报错色（红），唯一不可逆的一档。
+ * 描边让色块在 hover / 选中的行底色上仍然有明确边界。
+ */
+.cc-fate {
+  flex: none;
+  width: 16px;
+  line-height: 15px;
+  text-align: center;
+  font-size: 10px;
+  font-weight: 600;
+  border-radius: 3px;
+  border: 1px solid var(--cc-line);
+  color: var(--dsw-alias-label-secondary);
+  background: var(--dsw-alias-bg-layer-1);
+}
+
+.cc-fate[data-fate="摘"] {
+  color: var(--cc-fate-extract);
+  border-color: var(--cc-fate-extract);
+  background: color-mix(in srgb, var(--cc-fate-extract) 14%, transparent);
+}
+
+.cc-fate[data-fate="删"] {
+  color: var(--cc-danger);
+  border-color: var(--cc-danger);
+  background: color-mix(in srgb, var(--cc-danger) 16%, transparent);
 }
 
 .cc-badge {
