@@ -351,7 +351,21 @@ describe("恢复预检", () => {
       events: () => [],
       surface: () => surface,
       eventAt: (seq) =>
-        seq === 42 ? { type: "tool/result", seq: 42, data: { message: { content: CONTENT } } } : undefined,
+        // 42 是原文，100 是占位节点（当前 surface 上的节点）：两者 data 不同
+        // （step / toolCallId / message.id），恢复时必须用占位节点自己的 data。
+        seq === 42
+          ? { type: "tool/result", seq: 42, data: { turn: 1, step: 1, message: { role: "tool", content: CONTENT } } }
+          : seq === 100
+            ? {
+                type: "tool/result",
+                seq: 100,
+                data: {
+                  turn: 1,
+                  step: 8,
+                  message: { role: "tool", toolCallId: "call-x", id: "id-x", content: [{ type: "text", text: "[占位]" }] },
+                },
+              }
+            : undefined,
       append: (inputs) => inputs.map((_, index) => ({ seq: 200 + index })),
       flush: async () => true,
       trace: () => {},
@@ -389,6 +403,14 @@ describe("恢复预检", () => {
     expect((await checkRestore(rec, restoreDeps({ surface: () => [] }))).ok).toBe(false);
   });
 
+  it("占位节点没有 data ⇒ 拒绝", async () => {
+    const rec = await record();
+    const deps = restoreDeps({ eventAt: (seq) => (seq === 42 ? { type: "tool/result", seq: 42, data: { message: { content: CONTENT } } } : undefined) });
+    const check = await checkRestore(rec, deps);
+    expect(check.ok).toBe(false);
+    if (!check.ok) expect(check.reason).toContain("占位节点没有 data");
+  });
+
   it("日志里没有原文 ⇒ 拒绝", async () => {
     const rec = await record();
     expect((await checkRestore(rec, restoreDeps({ eventAt: () => undefined }))).ok).toBe(false);
@@ -424,7 +446,12 @@ describe("恢复写入", () => {
   }
 
   it("入参是 prune + replace，目标换成占位节点", async () => {
-    const inputs = restoreInputs(100, { turn: 1, message: { role: "tool", content: CONTENT } }, 200);
+    const inputs = restoreInputs(
+      100,
+      { turn: 1, message: { role: "tool", content: [{ type: "text", text: "[占位]" }] } },
+      CONTENT,
+      200,
+    );
     expect(inputs.length).toBe(2);
     const prune = inputs[0] as [string, { shadowedSeqs: number[] }];
     expect(prune[0]).toBe("compaction/prune");
@@ -435,11 +462,21 @@ describe("恢复写入", () => {
     expect(Object.keys(replace[2].surfaceOp).sort()).toEqual(["endSeq", "op", "startSeq"]);
   });
 
-  it("写回的是原文 data（逐字节一致）", () => {
-    const original = { turn: 1, step: 1, message: { role: "tool", content: CONTENT } };
-    const inputs = restoreInputs(100, original, 200);
+  it("写回的内容与原文逐字节一致，且只改 content", () => {
+    // 占位节点的 data（含它自己的 step / toolCallId / message.id）必须原样保留，
+    // 只有 message.content 换回原文 —— 宿主只允许改 content。
+    const placeholderData = {
+      turn: 1,
+      step: 8,
+      message: { role: "tool", toolCallId: "call-x", id: "id-x", content: [{ type: "text", text: "[占位]" }] },
+    };
+    const inputs = restoreInputs(100, placeholderData, CONTENT, 200);
     const replace = inputs[1] as [string, Record<string, unknown>];
-    expect(JSON.stringify(replace[1])).toBe(JSON.stringify(original));
+    const written = replace[1] as { step: number; message: Record<string, unknown> };
+    expect(written.step).toBe(8);
+    expect(written.message.toolCallId).toBe("call-x");
+    expect(written.message.id).toBe("id-x");
+    expect(JSON.stringify(written.message.content)).toBe(JSON.stringify(CONTENT));
   });
 
   it("成功执行返回 restoredSeq", async () => {

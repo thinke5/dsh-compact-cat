@@ -25,6 +25,13 @@ export interface SessionFace {
 export interface AgentLike {
   session?: SessionFace;
   ctx?: unknown;
+  /**
+   * 开启一个 marker 轮次（恢复与其它"只写一次就结束"的意图用它）。
+   *
+   * 宿主的 `followup` 把一条用户消息排进下一轮；返回 false / undefined 表示排不进去
+   * （agent 正忙或已停用）。这里**不 await**：调用方只要"意图已排队"。
+   */
+  followup?(message: unknown): unknown;
 }
 
 /** 从 agent 上取会话；形状不对时返回 undefined（不抛）。 */

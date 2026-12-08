@@ -10,12 +10,15 @@ import { Component, useCallback, useEffect, useMemo, useRef, useState } from "re
 import type { ComponentType, ReactNode } from "react";
 import type { ContextItem, DetailView, TrajectorySnapshot } from "../trajectory/types.js";
 import { fetchDetail, fetchSnapshot } from "./api.js";
+import { requestRestore } from "./restore.js";
+import { catalogForTool, fetchPolicies, type PolicyCatalogData } from "./policies.js";
 import { fetchSessionDiag, type SessionDiag } from "./session-diag.js";
 import { DiagBar } from "./diag-bar.js";
 import { DOCK_DEFAULT, Icon, SplitHandle } from "./chrome.js";
 import { detailHead } from "./detail-label.js";
 import { DEFAULT_DETAIL_TAB, DETAIL_TABS, type DetailTab } from "./detail-tabs.js";
 import { PolicyPanel } from "./policy-panel.js";
+import type { PolicyCatalogEntry } from "./policies.js";
 import { isEmptyPair, resultPairOf, type ResultSection } from "./result-pair.js";
 import { DETAIL_MEASURE_KEY, currentLang, measureKey, translatorFor } from "./i18n.js";
 import { barWidth, fateMark, fateTitleKey, flattenItems, itemTokens, maxItemTokens, signatureOf, tagText, tintOf } from "./items.js";
@@ -230,17 +233,67 @@ function Stats({ snapshot, t }: { snapshot: TrajectorySnapshot; t: Translator })
   );
 }
 
+/**
+ * 策略目录的取数状态。
+ *
+ * 只在「策略」tab 打开时才取（与原文一样按需），成功后缓存整表——
+ * 目录是静态数据，换条目不需要重取。失败保持 `undefined`，面板据此显示
+ * "读不到策略清单"，而不是把"没有策略"冒充成结果。
+ */
+function usePolicyCatalog(): {
+  catalog: PolicyCatalogData | undefined;
+  ensure: () => void;
+} {
+  const [catalog, setCatalog] = useState<PolicyCatalogData | undefined>();
+  const [attempted, setAttempted] = useState(false);
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+  const ensure = useCallback(() => {
+    if (attempted) return;
+    setAttempted(true);
+    const controller = new AbortController();
+    const handle = timeoutSignal(controller.signal, REQUEST_TIMEOUT);
+    fetchPolicies((input, init) => fetch(input, init), undefined, handle.signal)
+      .then((value) => {
+        if (!alive.current) return;
+        setCatalog(value);
+      })
+      .catch(() => {
+        // 目录只是辅助信息：取不到不是面板错误，下次打开 tab 会重试。
+        if (!alive.current) return;
+        setAttempted(false);
+      })
+      .finally(() => handle.dispose());
+  }, [attempted]);
+  return { catalog, ensure };
+}
+
 /** 详情面板：参数、原始 JSON、结果都是按文本渲染的纯文本。 */
 function DetailBody({
   detail,
   t,
   item,
+  policies,
+  onRestore,
 }: {
   detail: DetailView;
   t: Translator;
   item?: ContextItem;
+  /** 该工具可能应用的策略；`undefined` 表示目录还没取到。 */
+  policies?: readonly PolicyCatalogEntry[];
+  /** 恢复意图：由外层提供，缺省时不渲染恢复按钮。 */
+  onRestore?: () => Promise<void>;
 }) {
   const [tab, setTab] = useState<DetailTab>(DEFAULT_DETAIL_TAB);
+  const { catalog, ensure } = usePolicyCatalog();
+  useEffect(() => {
+    if (tab === "policy") ensure();
+  }, [tab, ensure]);
   return (
     <>
       <div className="cc-tabs">
@@ -278,7 +331,17 @@ function DetailBody({
         <pre className="cc-pre">{detail.arguments ?? t("detail.noArgs")}</pre>
       ) : null}
       {tab === "raw" ? <pre className="cc-pre">{detail.raw ?? ""}</pre> : null}
-      {tab === "policy" ? <PolicyPanel item={item} t={t} /> : null}
+      {tab === "policy" ? (
+        <PolicyPanel
+          item={item}
+          t={t}
+          policies={
+            policies ??
+            (catalog === undefined ? undefined : catalogForTool(catalog, item?.tool))
+          }
+          {...(onRestore === undefined ? {} : { onRestore })}
+        />
+      ) : null}
       {tab === "result" ? (
         <>
           {detail.shadowed !== undefined ? (
@@ -329,11 +392,14 @@ function DetailDock({
   item,
   t,
   onClose,
+  onRestore,
 }: {
   sessionId: string;
   item: ContextItem;
   t: Translator;
   onClose: () => void;
+  /** 恢复意图（发 POST，真正的写入在 marker 轮次里）。 */
+  onRestore?: () => Promise<void>;
 }) {
   const [detail, setDetail] = useState<DetailView | undefined>();
   const [failed, setFailed] = useState(false);
@@ -381,7 +447,7 @@ function DetailDock({
         ) : detail === undefined ? (
           <div className="cc-empty">{t("detail.loading")}</div>
         ) : (
-          <DetailBody detail={detail} t={t} item={item} />
+          <DetailBody detail={detail} t={t} item={item} {...(onRestore === undefined ? {} : { onRestore })} />
         )}
       </section>
     </div>
@@ -565,9 +631,9 @@ export function TrajectoryView({ sessionId, openTab, visible = true }: ViewProps
   // 轮数 0 表示宿主配置的默认窗口；翻页在 useTrajectory 里换算成追加量。
   const { snapshot, error, status, turns, setTurns, reload } = useTrajectory(sessionId, visible);
   const diag = useSessionDiag(sessionId, visible);
-  // 二期默认关闭：诊断路由在没有触发层时返回空记录，所以"未开启"由配置决定。
-  // 面板读不到插件配置 ⇒ 只要诊断里有记录就按已开启显示，否则按未开启。
-  const diagEnabled = diag !== undefined && (diag.entries.length > 0 || diag.disabled);
+  // 是否开启由诊断路由回传的**真实配置值**决定，不再靠"诊断里有没有记录"推断：
+  // 推断在"还没跑过一轮"时必然误报成未开启（这正是用户看到的现象）。
+  const diagEnabled = diag?.enabled ?? false;
   // 展开的轮次集合：在里面就展开。默认只有最新一轮，见下面的对账 effect。
   const [openTurns, setOpenTurns] = useState<ReadonlySet<number>>(new Set());
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(new Set());
@@ -751,6 +817,21 @@ export function TrajectoryView({ sessionId, openTab, visible = true }: ViewProps
                 item={selected}
                 t={t}
                 onClose={() => setSelected(undefined)}
+                {...(selected.ref.seq === undefined
+                  ? {}
+                  : {
+                      onRestore: () =>
+                        requestRestore(
+                          (input, init) => fetch(input, init),
+                          sessionId,
+                          `cc:${sessionId}:${selected.ref.seq}`,
+                          Date.now(),
+                        ).then(() => {
+                          // 恢复在 marker 轮次里才真正落盘：先重新取数，失败也静默
+                          // （轮询会再来一次）。
+                          reload();
+                        }),
+                    })}
               />
             </div>
           </>

@@ -688,8 +688,41 @@ body[data-ds-dark-theme] .cc-root {
 .cc-policy {
   display: flex;
   flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+/*
+ * 策略 tab 的两个区块：命中记录 / 可能应用的策略。
+ *
+ * 用分隔线 + 标题把"事实"与"可能"分开；两者内容里都只有策略 id 时，
+ * 光靠顺序区分不够。窄宽下（360px）每块都允许换行，不横向溢出。
+ */
+.cc-policy-section {
+  display: flex;
+  flex-direction: column;
   gap: 6px;
   min-width: 0;
+}
+
+.cc-policy-section + .cc-policy-section {
+  border-top: 1px solid var(--cc-line);
+  padding-top: 10px;
+}
+
+.cc-policy-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11px;
+}
+
+.cc-policy-section-head .cc-note {
+  font-size: 10px;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .cc-policy-action {
@@ -703,6 +736,43 @@ body[data-ds-dark-theme] .cc-root {
   font-size: 10px;
   color: var(--dsw-alias-label-secondary);
   overflow-wrap: anywhere;
+}
+
+/*
+ * 可能应用的策略清单。
+ *
+ * 360px 窄宽下策略 id 可能较长（`bash/placeholder`），所以 id 与说明分行；
+ * 每个块都带 `overflow-wrap: anywhere` + `min-width: 0`，长文案不横向溢出
+ * （与诊断状态条同一纪律）。
+ */
+.cc-policy-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.cc-policy-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cc-policy-list code {
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.cc-policy-scope {
+  font-size: 10px;
+  color: var(--dsw-alias-label-secondary);
+  overflow-wrap: anywhere;
+  min-width: 0;
 }
 
 /* ---------- 插件页配置表单 ---------- */

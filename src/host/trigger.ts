@@ -13,8 +13,12 @@
  *
  * 宿主能力全部通过 `TriggerDeps` 注入，所以可以脱离 DSH 直接测。
  */
-import { selectCandidates, type CandidateEvent } from "../policy/candidate.js";
+import { selectCandidates, type Candidate, type CandidateEvent } from "../policy/candidate.js";
+import { buildPathWriteIndex, type WriteScanEvent } from "../policy/write-index.js";
 import { resolvePolicy, POLICY_VERSION } from "../policy/index.js";
+import { planWithGate } from "../policy/gated-plan.js";
+import { cancelledReason } from "../policy/survivor-gate.js";
+import { toPlannedEdits, ledgerActionOf } from "../executor/plan.js";
 import { validatePlan, createBreaker, type GuardEvent, type PlannedEdit } from "../guard/index.js";
 import { executePass, type ExecutorDeps } from "../executor/index.js";
 import { makeHandle } from "../ledger/hash.js";
@@ -37,6 +41,12 @@ export interface TriggerDeps {
   pressureRatio(): number | undefined;
   /** 账本是否可写。 */
   ledgerWritable(): boolean;
+  /**
+   * 同一路径在此之后是否有**成功**写入（`read/stale` 用）。
+   *
+   * 由宿主侧预计算：策略层不该自己解析调用序列。未提供时 `read/stale` 不生效。
+   */
+  pathWrittenAfter?: (path: string, afterSeq: number) => boolean;
   /** 执行器（批量 append + flush + 账本）。 */
   executor: ExecutorDeps;
   diagnostics: SessionDiagnostics;
@@ -52,6 +62,13 @@ export interface TriggerConfig {
   minGainTokens: number;
   maxEditsPerPass: number;
   urgentRatio: number;
+  /**
+   * 是否启用跨候选策略（`read/stale`、`read/duplicate`、`read/reread`、`grep/miss`）。
+   *
+   * 它们会产出 `drop` / `seal` —— 内容真的从模型可见上下文里消失。
+   * 单独开关：出问题时能只关掉删除类策略，保留占位压缩。
+   */
+  crossCandidate: boolean;
 }
 
 /** 一次 pass 的结果（供调用方与测试断言）。 */
@@ -120,10 +137,88 @@ export async function runPass(
 
   const bySeq = new Map<number, GuardEvent>();
   for (const event of events) bySeq.set(event.seq, event);
+  const candidateBySeq = new Map<number, Candidate>();
+  for (const candidate of candidates) candidateBySeq.set(candidate.seq, candidate);
 
-  const edits: PlannedEdit[] = [];
-  let freedTokens = 0;
+  // `read/stale` 需要"同一路径之后有没有成功写入"。宿主没提供注入时（`deps` 里可缺省），
+  // 由触发层自己从事件序列建索引——一次扫描，之后按 (path, seq) 查。
+  //
+  // 抽成变量而不是就地调用：策略层会对**每条** read 候选问一次，逐次全量扫事件
+  // 会让 pass 退化成 O(n²)。
+  const pathWrittenAfter = deps.pathWrittenAfter ?? buildPathWriteIndex(events as readonly WriteScanEvent[]);
+
+  // ── 跨候选策略 + survivor gate ───────────────────────────────
+  // 与单候选策略**互斥**：一条候选只由一个策略处理，避免 placeholder 与 drop 打架。
+  const crossDecided = new Set<number>();
+  const crossEdits: PlannedEdit[] = [];
+  let crossFreed = 0;
+  let crossAction: "drop" | "seal" | undefined;
+  if (config.crossCandidate) {
+    const plan = planWithGate(candidates, {
+      // 句柄与 token **按候选提供**：`read/stale.decide()` 用它们构造占位。
+      // 早先在这里塞一个全局 `handle` / `tokens`，等于让每条占位都写同一个句柄、
+      // 都声称同样的 token 数——面板上看着像真值，其实是伪造的。
+      handleOf: (seq) => makeHandle(sessionId, seq),
+      tokensOf: (seq) => heuristicOf.get(seq) ?? 0,
+      pathWrittenAfter,
+      maxEditsPerPass: config.maxEditsPerPass,
+      // 保留窗口内的 surface 节点也要参与 gate：它们是活副本。
+      liveCopies: surface
+        .filter((seq) => !candidateBySeq.has(seq))
+        .flatMap((seq) => {
+          const data = bySeq.get(seq)?.data;
+          if (!isRecord(data)) return [];
+          const message = data.message;
+          const content = isRecord(message) ? message.content : undefined;
+          return Array.isArray(content) ? [{ seq, content }] : [];
+        }),
+    });
+    // gate 取消项：**独立终态**，不进 defer、不参与写入，
+    // 也**不能再走单候选策略**——否则取消完又被 placeholder 压一次，
+    // gate 的裁决就白做了（"只取消、不修补"变成"取消后换个方式删"）。
+    for (const cancelled of plan.cancelled) {
+      crossDecided.add(cancelled.decision.seq);
+      diagnostics.skip(
+        sessionId,
+        turn,
+        "gate-cancelled",
+        `#${cancelled.decision.seq} ${cancelledReason(cancelled.verdict)}`,
+      );
+    }
+    const built = toPlannedEdits(plan.kept, {
+      sessionId,
+      handleOf: (seq) => makeHandle(sessionId, seq),
+      estimate: (content) => deps.estimateMessage({ role: "tool", content }),
+      originalTokensOf: (seq) => heuristicOf.get(seq) ?? 0,
+      dataOf: (seq) => {
+        const data = bySeq.get(seq)?.data;
+        return data !== undefined && isRecord(data) ? data : undefined;
+      },
+      candidateOf: (seq) => candidateBySeq.get(seq),
+    });
+    for (const edit of built.edits) crossDecided.add(edit.seq);
+    crossEdits.push(...built.edits);
+    crossFreed = built.freedTokens;
+    // 记录这批删除类动作的种类（drop 优先于 seal：墓碑更"重"）。
+    for (const gated of plan.kept) {
+      const action = ledgerActionOf(gated.decision);
+      if (action === "drop") crossAction = "drop";
+      else if (action === "seal" && crossAction !== "drop") crossAction = "seal";
+    }
+  }
+
+  const edits: PlannedEdit[] = [...crossEdits];
+  let freedTokens = crossFreed;
+  // 单候选路径的**剩余额度**：跨候选已经用掉一部分。
+  //
+  // 早先这里完全没有上限，把候选全塞进一批交给 guard；guard 第 10 项看到
+  // `edits.length > maxEditsPerPass` 就整批拒绝，于是这种会话**每一轮**都是
+  // `guard-rejected`，连续两次后熔断停用压缩——表现是"开了压缩，一片安静"。
+  const remaining = Math.max(0, config.maxEditsPerPass - crossEdits.length);
+  const single: PlannedEdit[] = [];
   for (const candidate of candidates) {
+    // 已被跨候选策略处理的不再走单候选策略（互斥）。
+    if (crossDecided.has(candidate.seq)) continue;
     const event = bySeq.get(candidate.seq);
     if (event === undefined || !isRecord(event.data)) continue;
     const originalTokens = heuristicOf.get(candidate.seq) ?? 0;
@@ -138,7 +233,7 @@ export async function runPass(
     if (decision.decision.action !== "placeholder") continue;
     const placeholderContent = decision.decision.content;
     const placeholderTokens = deps.estimateMessage({ role: "tool", content: placeholderContent });
-    edits.push({
+    single.push({
       seq: candidate.seq,
       callSeq: candidate.callSeq,
       handle: makeHandle(sessionId, candidate.seq),
@@ -149,8 +244,17 @@ export async function runPass(
       placeholderContent,
       placeholderTokens,
     });
-    freedTokens += originalTokens - placeholderTokens;
   }
+  // 尾部优先：`candidates` 是 seq 升序，靠后的（模型刚用过的）更有用，
+  // 所以超出额度时按 seq 降序取前 N 条，再恢复升序交给执行器。
+  //
+  // 额度充足时截断不动任何东西——与"全取"等价，不改变既有行为。
+  const chosen =
+    single.length <= remaining
+      ? single
+      : [...single].sort((a, b) => b.seq - a.seq).slice(0, remaining).sort((a, b) => a.seq - b.seq);
+  edits.push(...chosen);
+  for (const edit of chosen) freedTokens += edit.originalTokens - edit.placeholderTokens;
 
   if (edits.length === 0) {
     diagnostics.skip(sessionId, turn, "no-candidates", "策略层没有产出可压的条目");
@@ -192,7 +296,14 @@ export async function runPass(
   }
 
   // ── 一次批量提交 + 一次 flush ────────────────────────────────
-  const result = await executePass(edits, deps.executor, { policyVersion: POLICY_VERSION, turn });
+  // 账本动作：跨候选策略产出的编辑是删除类（墓碑 / 封存），单候选是占位。
+  // 混批时按"有删除类"记，避免账本把墓碑记成占位（恢复时行为会不同）。
+  const batchAction = crossEdits.length > 0 ? (crossAction ?? "drop") : "placeholder";
+  const result = await executePass(edits, deps.executor, {
+    policyVersion: POLICY_VERSION,
+    turn,
+    action: batchAction,
+  });
   if (!result.landed) {
     diagnostics.skip(sessionId, turn, result.reason?.includes("账本不可写") ? "ledger-refusing" : "error", result.reason);
     return { reason: "error", edits: 0, freedTokens: 0 };

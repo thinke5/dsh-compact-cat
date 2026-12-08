@@ -56,6 +56,13 @@ export interface ExecuteOptions {
   policyVersion: number;
   /** 当前轮次号。 */
   turn: number;
+  /**
+   * 账本动作：默认 `placeholder`。
+   *
+   * `drop` / `seal` 的写入协议与 `placeholder` 完全相同（都是 prune + replace），
+   * 区别只在 content 与记账动作 —— 所以由调用方按决策传入。
+   */
+  action?: CompactionRecord["action"];
 }
 
 /**
@@ -140,7 +147,7 @@ export async function executePass(
       sessionId: deps.sessionId,
       targetSeq: edit.seq,
       policy: { id: edit.policy, version: options.policyVersion },
-      action: "placeholder",
+      action: options.action ?? "placeholder",
       originalHash,
       hashVersion: 1,
       originalTokens: edit.originalTokens,

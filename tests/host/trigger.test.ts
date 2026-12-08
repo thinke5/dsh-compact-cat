@@ -22,6 +22,7 @@ const CONFIG: TriggerConfig = {
   minGainTokens: 100,
   maxEditsPerPass: 32,
   urgentRatio: 0.9,
+  crossCandidate: false,
 };
 
 function event(type: string, seq: number, data: Record<string, unknown> = {}, over: Record<string, unknown> = {}) {
@@ -246,6 +247,115 @@ describe("runPass guard 拦截", () => {
     await runPass(deps, CONFIG, 2);
     const entry = deps.diagnostics.read("session-a")[0];
     expect(entry?.message).toContain("[3]");
+  });
+});
+
+describe("runPass 单次上限", () => {
+  /** `manyResults(5)` 产出的 5 条结果 seq。 */
+  const fiveSeqs = (): number[] => [3, 6, 9, 12, 15];
+
+  /** 一条轮次带 N 个可压的 bash 结果。 */
+  function manyResults(count: number): ReturnType<typeof event>[] {
+    const big = "x".repeat(4000);
+    const events: ReturnType<typeof event>[] = [event("turn/start", 0, { turn: 1 })];
+    for (let index = 0; index < count; index += 1) {
+      const callSeq = 2 + index * 3;
+      events.push(
+        event("tool/call", callSeq, { callId: `c${index}`, name: "bash", arguments: "{}", turn: 1 }),
+        event(
+          "tool/result",
+          callSeq + 1,
+          {
+            turn: 1,
+            step: 1,
+            message: {
+              role: "tool",
+              source: { kind: "tool", callId: `c${index}` },
+              toolCallId: `c${index}`,
+              content: [{ type: "text", text: big }],
+            },
+          },
+          { surfaceOp: "append", sourceEventSeqs: [callSeq] },
+        ),
+      );
+    }
+    // 第 1 轮最后一条结果的 seq 是 2 + (count-1)*3 + 1 = 3*count；
+    // 第 2 轮的 turn/end 故意不写（轮次仍打开，位于 turn-stopping）。
+    const last = 3 * count;
+    events.push(
+      event("turn/end", last + 1, { turn: 1, reason: { kind: "completed" } }),
+      event("turn/start", last + 2, { turn: 2 }),
+      event("tool/call", last + 4, { callId: "cw", name: "bash", arguments: "{}", turn: 2 }),
+      event(
+        "tool/result",
+        last + 5,
+        {
+          turn: 2,
+          step: 1,
+          message: {
+            role: "tool",
+            source: { kind: "tool", callId: "cw" },
+            toolCallId: "cw",
+            content: [{ type: "text", text: big }],
+          },
+        },
+        { surfaceOp: "append", sourceEventSeqs: [last + 4] },
+      ),
+      event("step/end", last + 6, { turn: 2, step: 1 }),
+    );
+    return events;
+  }
+
+  it("**单候选路径也受 maxEditsPerPass 约束**：不能把 5 条全塞进一批让 guard 整批拒绝", async () => {
+    // 早先只有跨候选路径截断；5 条候选 + maxEditsPerPass=2 时 guard 的第 10 项
+    // 直接拒整批，于是这个会话的每一轮都 `guard-rejected`，连续两次后熔断。
+    const events = manyResults(5);
+    const deps = depsOf({
+      events: () => events,
+      surface: () => [...fiveSeqs(), 20],
+      measure: () => ({
+        totalTokens: 50000,
+        nodes: [...fiveSeqs(), 20].map((seq) => ({ seq, tokens: 5000, heuristicTokens: 5000 })),
+      }),
+    });
+    const outcome = await runPass(deps, { ...CONFIG, maxEditsPerPass: 2 }, 2);
+    // 必须真的写出去（有上限而不是被拒）。
+    expect(outcome.reason).toBeUndefined();
+    expect(outcome.edits).toBe(2);
+    expect(appended[0]?.length).toBe(4); // 2 × (prune + replace)
+  });
+
+  it("上限优先保留靠后的结果（尾部优先：越近越有用）", async () => {
+    const events = manyResults(5);
+    const deps = depsOf({
+      events: () => events,
+      surface: () => [...fiveSeqs(), 20],
+      measure: () => ({
+        totalTokens: 50000,
+        nodes: [...fiveSeqs(), 20].map((seq) => ({ seq, tokens: 5000, heuristicTokens: 5000 })),
+      }),
+    });
+    await runPass(deps, { ...CONFIG, maxEditsPerPass: 2 }, 2);
+    const pruned = (appended[0] ?? [])
+      .filter((input) => (input as unknown[])[0] === "compaction/prune")
+      .map((input) => ((input as unknown[])[1] as { shadowedSeqs: number[] }).shadowedSeqs[0]);
+    // 靠后的两条（12、15）优先。
+    expect(pruned.sort((a, b) => (a as number) - (b as number))).toEqual([12, 15]);
+  });
+
+  it("maxEditsPerPass=0 ⇒ 什么都不写（不是写全量）", async () => {
+    const events = manyResults(3);
+    const deps = depsOf({
+      events: () => events,
+      surface: () => [3, 6, 9, 14],
+      measure: () => ({
+        totalTokens: 50000,
+        nodes: [3, 6, 9, 14].map((seq) => ({ seq, tokens: 5000, heuristicTokens: 5000 })),
+      }),
+    });
+    const outcome = await runPass(deps, { ...CONFIG, maxEditsPerPass: 0 }, 2);
+    expect(outcome.edits).toBe(0);
+    expect(appended.length).toBe(0);
   });
 });
 

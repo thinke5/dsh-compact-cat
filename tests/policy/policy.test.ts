@@ -258,6 +258,8 @@ describe("策略层", () => {
       turn: 3,
       content: [{ type: "text", text: "x".repeat(100) }],
       outcome: "unknown" as const,
+      tool: "bash",
+      args: undefined,
       ...over,
     };
   }

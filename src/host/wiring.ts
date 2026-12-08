@@ -36,6 +36,13 @@ export interface TriggerHandle {
   dispose(): void;
   /** per-session 诊断：面板与 `/api/compact-cat/session-diag` 读它。 */
   diagnostics: SessionDiagnostics;
+  /**
+   * 开启一个 marker 轮次：把恢复意图交给该会话的 `agent/pre-step`。
+   *
+   * 返回 `false` 表示排不进去（会话不活跃 / agent 不支持 followup）。
+   * **只发意图**：真正的写入发生在 marker 轮次的 pre-step 里，返回值不代表写完。
+   */
+  startMarkerTurn(sessionId: string, marker: unknown): boolean;
 }
 
 /**
@@ -94,7 +101,12 @@ export function installTrigger(ctx: any, config: PluginConfig, trace: (message: 
   });
 
   // ── agent/turn-stopping：唯一写入点 ──────────────────────────
-  off("agent/turn-stopping", (payload: { agent?: AgentLike; turn?: number }) => {
+  // ⚠️ 必须 `await`：`turn-stopping` 之后紧接着就是 `turn/end`。
+  // 用 `void runPass(...)` 时写入会漂到轮次关闭之后，`tool/result`(replace) 落在
+  // turn 之外，宿主重载直接判会话损坏（SessionFormatError: tool/result is outside
+  // an open turn）。实测损坏过一次会话日志，故这里同步等待，且用 await 而非
+  // 返回 promise —— serial 监听器返回 promise 会改变 bail 语义。
+  off("agent/turn-stopping", async (payload: { agent?: AgentLike; turn?: number }) => {
     try {
       const agent = payload?.agent;
       if (agent === undefined) return undefined;
@@ -104,16 +116,11 @@ export function installTrigger(ctx: any, config: PluginConfig, trace: (message: 
       const turn = typeof payload?.turn === "number" ? payload.turn : 0;
       const deps = buildDeps(ctx, session, sessionId, config, diagnostics, trace);
       // 全捕获：抛错会让整轮以 error 结束。
-      void runPass(deps, triggerConfig(config), turn)
-        .then((outcome) => {
-          if (outcome.reason === "guard-rejected") noteGuardFailure(deps, turn);
-          else if (outcome.edits > 0) noteGuardSuccess(sessionId);
-        })
-        .catch((error: unknown) => {
-          diagnostics.error(sessionId, turn, messageOf(error));
-          trace(`会话 ${sessionId} 第 ${turn} 轮压缩失败：${messageOf(error)}`);
-        });
+      const outcome = await runPass(deps, triggerConfig(config), turn);
+      if (outcome.reason === "guard-rejected") noteGuardFailure(deps, turn);
+      else if (outcome.edits > 0) noteGuardSuccess(sessionId);
     } catch (error) {
+      // 写失败只能记诊断：此时 transcript 可能已有部分事件，不能回滚。
       trace(`agent/turn-stopping 处理失败：${messageOf(error)}`);
     }
     // serial：返回任何非 null/false/undefined 的值都会让后续监听器不再执行。
@@ -168,6 +175,40 @@ export function installTrigger(ctx: any, config: PluginConfig, trace: (message: 
 
   return {
     diagnostics,
+    startMarkerTurn(sessionId: string, marker: unknown): boolean {
+      try {
+        // 按 sessionId 找活跃 agent：`agents` 的 key 是 agent 对象，所以先反查。
+        for (const [agent, state] of agents) {
+          const session = hostSessionOf(agent as unknown as AgentLike);
+          if (session === undefined || sessionIdOf(session) !== sessionId) continue;
+          const target = agent as unknown as AgentLike;
+          if (typeof target.followup !== "function") {
+            trace(`会话 ${sessionId} 的 agent 不支持 followup，无法开启 marker 轮次`);
+            return false;
+          }
+          // pre-step 只认 `state.pendingRestore`：先登记，再排队，顺序不能反。
+          const handle = markerHandleOf(marker);
+          if (handle === undefined) {
+            trace("marker 消息里取不到句柄，拒绝开启 marker 轮次");
+            return false;
+          }
+          state.pendingRestore = { handle, resolve: () => {} };
+          try {
+            target.followup(marker);
+          } catch (error) {
+            state.pendingRestore = undefined;
+            trace(`开启 marker 轮次失败：${messageOf(error)}`);
+            return false;
+          }
+          return true;
+        }
+        trace(`会话 ${sessionId} 没有活跃 agent，无法开启 marker 轮次`);
+        return false;
+      } catch (error) {
+        trace(`startMarkerTurn 失败：${messageOf(error)}`);
+        return false;
+      }
+    },
     dispose() {
       for (const dispose of disposers.splice(0)) {
         try {
@@ -183,6 +224,29 @@ export function installTrigger(ctx: any, config: PluginConfig, trace: (message: 
   };
 }
 
+/**
+ * 从 marker 消息里取句柄。
+ *
+ * `markerMessage(handle)` 是宿主可读的文本；这里按它的固定前缀取回句柄，
+ * 避免把"消息结构"再复制一份到 wiring 里。
+ */
+function markerHandleOf(marker: unknown): string | undefined {
+  if (typeof marker === "string") return parseHandleSafe(marker) === undefined ? undefined : marker;
+  if (typeof marker !== "object" || marker === null) return undefined;
+  // `markerMessage()` 的形状是 `{ role, content: [{ type: "text", text }], id }`；
+  // 句柄按固定前缀 `cc:` 出现在首块文本里。取回后再用 `parseHandleSafe` 验一遍，
+  // 不合法就不开启轮次（宁可拒绝，也不要写一个指不到账本的句柄）。
+  const content = (marker as { content?: unknown }).content;
+  const blocks = Array.isArray(content) ? content : [];
+  for (const block of blocks) {
+    const text = (block as { text?: unknown })?.text;
+    if (typeof text !== "string") continue;
+    const match = /cc:[A-Za-z0-9_:-]+/.exec(text);
+    if (match !== null && parseHandleSafe(match[0]) !== undefined) return match[0];
+  }
+  return undefined;
+}
+
 function triggerConfig(config: PluginConfig) {
   return {
     enabled: config.compactionEnabled,
@@ -191,6 +255,8 @@ function triggerConfig(config: PluginConfig) {
     minGainTokens: config.minGainTokens,
     maxEditsPerPass: config.maxEditsPerPass,
     urgentRatio: URGENT_RATIO,
+    // 跨候选策略（删除类）跟随总开关：没有独立配置键，避免多一个"整行插件消失"的失败模式。
+    crossCandidate: config.compactionEnabled,
   };
 }
 

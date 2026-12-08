@@ -60,9 +60,22 @@ const SURFACE_TYPES = new Set([
   "tool/ptc-dispatch",
 ]);
 
-/** 骨架阶段的唯一策略：一期不压缩任何条目，全部记为 defer。 */
+/**
+ * 骨架阶段的唯一策略：投影层不调用策略表，全部记为 defer。
+ *
+ * 这里**不是**"没有压缩"：二期已经会在 `agent/turn-stopping` 里真的改写入。
+ * 区别在于投影层是纯函数、被每轮轮询调用，不同步跑策略表（策略要看完整候选
+ * 集合与 survivor gate，那是触发层的事）。所以这里的判定只能如实说
+ * "投影层不预跑策略"，不能冒充成"压缩未启用"。
+ *
+ * 真实处理结果不从 `policy` 读，而是由 `fate`（从 `surfaceOp` 归并出的压缩事实）
+ * 表达；面板的「本条命中的策略」正是这样分工的。
+ */
 export const NOOP_POLICY = "noop/keep";
-const NOOP_DECISION: Decision = { action: "defer", reason: "一期未启用压缩" };
+const NOOP_DECISION: Decision = {
+  action: "defer",
+  reason: "投影层不预跑策略：真实处理结果见“处理结果”，该工具可能应用的策略见下方清单",
+};
 
 export function decide(): ItemDecision {
   return { policy: NOOP_POLICY, decision: NOOP_DECISION };
@@ -542,7 +555,7 @@ function sumResults(item: ContextItem): number {
   );
 }
 
-/** 给调用与子调用挂上策略判定：一期只有 noop/keep，判定恒为 defer。 */
+/** 给调用与子调用挂上策略判定：投影层不跑策略表，一律挂 noop/keep → defer。 */
 function decideAll(items: ContextItem[]): ContextItem[] {
   const visit = (item: ContextItem): ContextItem => {
     const next = item.kind === "call" || item.kind === "sub" ? { ...item, policy: decide() } : item;
@@ -552,7 +565,7 @@ function decideAll(items: ContextItem[]): ContextItem[] {
 }
 
 /**
- * 统计一期“未覆盖”的候选：所有 defer 判定。
+ * 统计“未覆盖”的候选：所有 defer 判定。
  *
  * 判定直接读条目上已挂的 `policy`（`decideAll` 挂的），不再重新调 `decide()`：
  * 一旦判定变成有状态或有代价，列表显示与统计就会分叉。

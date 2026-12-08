@@ -374,6 +374,54 @@ export function installRoutes(
   return () => disposeAll(disposers);
 }
 
+/**
+ * 注册一条**写**路由。
+ *
+ * 与 `installRoutes` 分开的原因是围栏不同：只读围栏对非 GET/HEAD 直接 405，
+ * 而写路由要 POST + 自己的 `writeFence`（CSRF 头、幂等键、速率、体积）。
+ *
+ * 写路由只走 `connection.fetch`：它带的浏览器 cookie 才有宿主鉴权语义；
+ * `webServer` 面没有那套鉴权，注册上去等于开一个绕过鉴权的写入口。
+ */
+export interface WritableRoute {
+  path: string;
+  methods: readonly string[];
+  requestBody: "buffered";
+  fetch(request: Request): Promise<Response>;
+}
+
+export function installWriteRoute(
+  host: RouteHost,
+  route: WritableRoute,
+  trace: (message: string) => void = () => {},
+): () => void {
+  const registry = host.connectionFetch;
+  if (registry === undefined || typeof registry.register !== "function") {
+    trace(`写路由未注册 ${route.path}：宿主没有 connection.fetch`);
+    return () => {};
+  }
+  try {
+    const dispose = registry.register({
+      path: route.path,
+      methods: route.methods,
+      requestBody: route.requestBody,
+      // 箭头转发而不是直接传 `route.fetch`：方法引用会丢 `this`。
+      fetch: (request: Request) => route.fetch(request),
+    });
+    trace(`写路由已注册 ${route.path}`);
+    return () => {
+      try {
+        (dispose as () => void)?.();
+      } catch {
+        // 卸载失败不阻止其它清理。
+      }
+    };
+  } catch (error) {
+    trace(`写路由注册失败 ${route.path}：${error instanceof Error ? error.message : String(error)}`);
+    return () => {};
+  }
+}
+
 function disposeAll(disposers: (() => void)[]): void {
   // 幂等：热重载时我们主动卸一次，宿主生命周期结束时可能还会再调一次。
   const pending = disposers.splice(0, disposers.length);

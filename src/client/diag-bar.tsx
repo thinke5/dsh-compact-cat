@@ -19,21 +19,39 @@ export interface DiagBarModel {
   titleKey: LocaleKey;
   /** 最近一条记录（没有则为 undefined）。 */
   entry?: DiagEntry;
+  /** 还没跑过一轮时的说明（含阈值），让"开了没反应"能自解释。 */
+  idleNote?: string;
 }
 
 /**
  * 从诊断快照算出状态条的模型。
  *
- * `enabled` 来自插件配置（面板自己读不到配置时传 undefined ⇒ 按"未开启"显示，
- * 因为二期默认关闭，而诊断路由在没有触发层时返回空记录）。
+ * `enabled` 必须是诊断路由回传的**真实配置值**，不能靠"诊断里有没有记录"推断：
+ * 推断在"配置已开、但还没跑过一轮"时必然误报成未开启。
  */
 export function diagBarModel(diag: SessionDiag | undefined, enabled: boolean): DiagBarModel {
   if (diag?.disabled === true) {
-    return { tone: "tripped", titleKey: "diag.tripped", ...(latestEntry(diag) === undefined ? {} : { entry: latestEntry(diag) }) };
+    const entry = latestEntry(diag);
+    return {
+      tone: "tripped",
+      titleKey: "diag.tripped",
+      ...(entry === undefined ? {} : { entry }),
+    };
   }
   if (!enabled) return { tone: "off", titleKey: "diag.disabled" };
+  // 配置开着但触发层没装上：回传的阈值是兜底值，**不能**显示成真实阈值。
+  // 这是"装了没生效"，与"还没跑到阈值"是两码事。
+  if (diag?.installed === false) return { tone: "off", titleKey: "diag.notInstalled" };
   const entry = latestEntry(diag);
-  if (entry === undefined) return { tone: "active", titleKey: "diag.none" };
+  if (entry === undefined) {
+    // 已开启但还没有任何记录：说清阈值，避免用户以为开关没生效。
+    const minTokens = diag?.minTokens;
+    return {
+      tone: "active",
+      titleKey: "diag.none",
+      ...(minTokens === undefined ? {} : { idleNote: `minTokens=${minTokens}` }),
+    };
+  }
   const titleKey: LocaleKey =
     entry.kind === "pass" ? "diag.lastPass" : entry.kind === "error" ? "diag.error" : "diag.skip";
   return { tone: "active", titleKey, entry };
@@ -67,6 +85,9 @@ export function DiagBar({
         <span className="cc-tag">{t(model.titleKey)}</span>
       </span>
       {model.tone === "off" ? <div className="cc-note">{t("diag.off")}</div> : null}
+      {model.idleNote === undefined ? null : (
+        <div className="cc-note">{`${t("diag.none")} · ${model.idleNote}`}</div>
+      )}
       {model.entry === undefined ? null : (
         <div className="cc-diag-body" data-kind={model.entry.kind}>
           {entrySummary(model.entry, t)}

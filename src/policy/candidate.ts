@@ -39,6 +39,10 @@ export interface Candidate {
   content: unknown[];
   /** 结构化的失败信号（见 `classifyOutcome`）。 */
   outcome: Outcome;
+  /** 发起它的工具名（`tool/call` 的 `data.name`）；跨规则策略要用。 */
+  tool: string;
+  /** 发起它的调用参数（`tool/call` 的 `data.arguments`）。 */
+  args: unknown;
 }
 
 /** 结果分类：只看结构信号，不靠关键词猜测。 */
@@ -204,6 +208,8 @@ export function selectCandidates(
       turn,
       content: Array.isArray(content) ? content : [],
       outcome: classifyOutcome(message, content),
+      tool: typeof call?.data?.name === "string" ? call.data.name : "tool",
+      args: call?.data?.arguments,
     });
   }
   return candidates;

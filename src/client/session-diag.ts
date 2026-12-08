@@ -22,12 +22,32 @@ export interface DiagEntry {
   freedTokens?: number;
 }
 
-/** 一个会话的诊断快照。 */
+/**
+ * 一个会话的诊断快照。
+ *
+ * ⚠️ **契约**：`enabled` / `installed` / `minTokens` / `keepRecentTurns` 都是
+ * **必填**。宿主与客户端同包发布，缺字段说明两侧版本不一致，宁可让解析报出字段名
+ * 也不要静默按"未开启"显示——那种误报会让人去配置页反复开关一个本来正常的功能。
+ */
 export interface SessionDiag {
   session: string;
   /** 该会话的压缩是否已被停用（熔断 / 对账 unknown）。 */
   disabled: boolean;
   entries: DiagEntry[];
+  /** 插件的 `compactionEnabled`：由宿主回传真实值，客户端不推断。 */
+  enabled: boolean;
+  /**
+   * 触发层是否真的装上了。
+   *
+   * 与 `enabled` 是两件事：`enabled=true` 但 `installed=false` 表示"配置开了、
+   * 触发层没起来"——这时回传的阈值是**兜底值**（全 0），不能拿去显示成
+   * "minTokens=0"（那会让人以为阈值配成了 0）。
+   */
+  installed: boolean;
+  /** 生效的 `minTokens`（面板说明"为什么还没触发"用）。 */
+  minTokens: number;
+  /** 生效的 `keepRecentTurns`。 */
+  keepRecentTurns: number;
 }
 
 /** 解析失败：消息带字段路径。 */
@@ -106,10 +126,27 @@ export function parseSessionDiag(value: unknown): SessionDiag {
   if (!Array.isArray(entries)) {
     throw new DiagParseError("sessionDiag.entries", `应为数组，实际是 ${describe(entries)}`);
   }
+  const num = (key: string): number => {
+    const raw = value[key];
+    if (typeof raw !== "number" || !Number.isFinite(raw)) {
+      throw new DiagParseError(`sessionDiag.${key}`, `应为有限数字，实际是 ${describe(raw)}`);
+    }
+    return raw;
+  };
+  if (typeof value.enabled !== "boolean") {
+    throw new DiagParseError("sessionDiag.enabled", `应为布尔，实际是 ${describe(value.enabled)}`);
+  }
+  if (typeof value.installed !== "boolean") {
+    throw new DiagParseError("sessionDiag.installed", `应为布尔，实际是 ${describe(value.installed)}`);
+  }
   return {
     session,
     disabled: value.disabled,
     entries: entries.map((entry, index) => parseDiagEntry(entry, `sessionDiag.entries[${index}]`)),
+    enabled: value.enabled,
+    installed: value.installed,
+    minTokens: num("minTokens"),
+    keepRecentTurns: num("keepRecentTurns"),
   };
 }
 

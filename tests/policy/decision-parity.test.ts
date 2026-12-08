@@ -32,8 +32,18 @@ describe("Decision 两处声明一致", () => {
     ]);
   });
 
-  it("一期投影的 noop/keep 仍是 defer（压缩默认关闭）", async () => {
+  it("投影层的 noop/keep 仍是 defer（投影不跑策略表）", async () => {
     const { decide } = await import("../../src/trajectory/project.js");
     expect(decide().decision.action).toBe("defer");
+  });
+
+  it("投影层的 defer 理由不得声称“压缩未启用”（二期已可写）", async () => {
+    const { decide } = await import("../../src/trajectory/project.js");
+    const reason = decide().decision.reason;
+    // 这句说明会直接显示在面板上。二期压缩默认开关是关闭的，但开启后确实会写入，
+    // 所以理由只能说“投影层不预跑策略”，不能说“一期未启用压缩”这类过时结论。
+    expect(reason).not.toContain("一期");
+    expect(reason).not.toContain("未启用");
+    expect(reason.length).toBeGreaterThan(0);
   });
 });

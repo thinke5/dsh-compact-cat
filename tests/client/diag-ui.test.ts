@@ -28,7 +28,16 @@ function entry(over: Partial<DiagEntry> = {}): DiagEntry {
 }
 
 function diag(over: Partial<SessionDiag> = {}): SessionDiag {
-  return { session: "s", disabled: false, entries: [], ...over };
+  return {
+    session: "s",
+    disabled: false,
+    entries: [],
+    enabled: true,
+    installed: true,
+    minTokens: 20000,
+    keepRecentTurns: 1,
+    ...over,
+  };
 }
 
 function item(over: Partial<ContextItem> = {}): ContextItem {
@@ -66,17 +75,67 @@ describe("诊断解析", () => {
   });
 
   it("完整响应解析成功", () => {
-    const got = parseSessionDiag({ session: "s", disabled: true, entries: [entry()] });
+    const got = parseSessionDiag({
+      session: "s",
+      disabled: true,
+      entries: [entry()],
+      enabled: true,
+      installed: true,
+      minTokens: 200000,
+      keepRecentTurns: 1,
+    });
     expect(got.disabled).toBe(true);
     expect(got.entries.length).toBe(1);
+    expect(got.enabled).toBe(true);
+    expect(got.minTokens).toBe(200000);
+  });
+
+  it("缺 enabled 抛错（不回退成推断）", () => {
+    expect(() =>
+      parseSessionDiag({ session: "s", disabled: false, entries: [], minTokens: 1, keepRecentTurns: 1 }),
+    ).toThrow(/enabled/);
+  });
+
+  it("minTokens 非数字抛错", () => {
+    expect(() =>
+      parseSessionDiag({
+        session: "s",
+        disabled: false,
+        entries: [],
+        enabled: true,
+        installed: true,
+        minTokens: "x",
+        keepRecentTurns: 1,
+      }),
+    ).toThrow(/minTokens/);
   });
 
   it("entries 非数组抛错", () => {
-    expect(() => parseSessionDiag({ session: "s", disabled: false, entries: {} })).toThrow(/entries/);
+    expect(() =>
+      parseSessionDiag({
+        session: "s",
+        disabled: false,
+        entries: {},
+        enabled: true,
+        installed: true,
+        minTokens: 1,
+        keepRecentTurns: 1,
+      }),
+    ).toThrow(/entries/);
   });
 
   it("disabled 非布尔抛错", () => {
-    expect(() => parseSessionDiag({ session: "s", disabled: "yes", entries: [] })).toThrow(/disabled/);
+    expect(() =>
+      parseSessionDiag({
+        session: "s",
+        disabled: "yes",
+        entries: [],
+        enabled: true,
+        installed: true,
+        minTokens: 1,
+        keepRecentTurns: 1,
+      }),
+    ).toThrow(/disabled/);
   });
 
   it("latestEntry 取最后一条", () => {
@@ -89,6 +148,24 @@ describe("诊断解析", () => {
 describe("状态条模型", () => {
   it("未开启 ⇒ off", () => {
     expect(diagBarModel(undefined, false).tone).toBe("off");
+    // 真实配置为关闭时也显示 off，即使诊断里有记录。
+    expect(diagBarModel(diag({ enabled: false, entries: [entry()] }), false).tone).toBe("off");
+  });
+
+  it("**配置已开但触发层没装** ⇒ 不把兜底值显示成真实阈值", () => {
+    // 宿主在触发层缺失时回传 minTokens=0；若直接显示会变成"minTokens=0"，
+    // 看起来像用户把阈值配成了 0。
+    const model = diagBarModel(diag({ enabled: true, installed: false, entries: [] }), true);
+    expect(model.tone).toBe("off");
+    expect(model.titleKey).toBe("diag.notInstalled");
+    expect(model.idleNote).toBeUndefined();
+  });
+
+  it("**已开启但还没跑过一轮** ⇒ 不再误报成未开启", () => {
+    // 这正是用户遇到的现象：配置开了、诊断还空着。
+    const model = diagBarModel(diag({ enabled: true, entries: [] }), true);
+    expect(model.tone).toBe("active");
+    expect(model.titleKey).toBe("diag.none");
   });
 
   it("已开启但无记录 ⇒ active + 无记录文案", () => {

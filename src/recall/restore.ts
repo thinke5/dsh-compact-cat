@@ -81,7 +81,15 @@ export interface RestoreDeps {
 
 /** 恢复的预检结果。 */
 export type RestoreCheck =
-  | { ok: true; record: CompactionRecord; replaceSeq: number; originalData: Record<string, unknown> }
+  | {
+      ok: true;
+      record: CompactionRecord;
+      replaceSeq: number;
+      /** **占位节点**的完整 data：写入时只换 `message.content`，其余必须原样。 */
+      placeholderData: Record<string, unknown>;
+      /** 原文内容块（按 `targetSeq` 读日志原事件）。 */
+      originalContent: unknown[];
+    }
   | { ok: false; reason: string };
 
 /**
@@ -120,11 +128,22 @@ export async function checkRestore(
   if (actual !== record.originalHash) {
     return { ok: false, reason: `原文哈希不一致（账本 ${record.originalHash.slice(0, 12)}…，实际 ${actual.slice(0, 12)}…）` };
   }
+
+  // ⚠️ 写入时必须用**占位节点**的 data，只换 `message.content`。
+  // 宿主的 replace 契约要求除 content 外 data 深度 JSON 相等
+  // （`assertToolResultRewrite`）；用原事件的 data 会因为 `step` / `toolCallId` /
+  // `message.id` 不同而被拒（实测：`tool/result surface replacement may change only content`）。
+  const placeholder = deps.eventAt(record.replaceSeq);
+  const placeholderData = (placeholder as { data?: unknown } | undefined)?.data;
+  if (typeof placeholderData !== "object" || placeholderData === null || Array.isArray(placeholderData)) {
+    return { ok: false, reason: "占位节点没有 data（可能已被宿主压缩或 pruner 覆盖）" };
+  }
   return {
     ok: true,
     record,
     replaceSeq: record.replaceSeq,
-    originalData: data as Record<string, unknown>,
+    placeholderData: placeholderData as Record<string, unknown>,
+    originalContent: content,
   };
 }
 
@@ -133,12 +152,20 @@ export async function checkRestore(
  *
  * 与压缩同构：`compaction/prune` + `tool/result`（replace）相邻，
  * 只是内容换回原文、目标换成占位节点。
+ *
+ * `placeholderData` 必须是**占位节点**的 data：宿主只允许改 `message.content`，
+ * 其余字段（`step` / `toolCallId` / `message.id`）必须与当前 surface 节点一致。
  */
 export function restoreInputs(
   replaceSeq: number,
-  originalData: Record<string, unknown>,
+  placeholderData: Record<string, unknown>,
+  originalContent: unknown[],
   placeholderTokens: number,
 ): unknown[] {
+  const message =
+    typeof placeholderData.message === "object" && placeholderData.message !== null
+      ? (placeholderData.message as Record<string, unknown>)
+      : {};
   return [
     [
       "compaction/prune",
@@ -150,7 +177,7 @@ export function restoreInputs(
     ],
     [
       "tool/result",
-      { ...originalData },
+      { ...placeholderData, message: { ...message, content: originalContent } },
       {
         surfaceOp: { op: "replace", startSeq: replaceSeq, endSeq: replaceSeq },
         sourceEventSeqs: [replaceSeq],
@@ -184,7 +211,8 @@ export async function executeRestore(
   }
   const inputs = restoreInputs(
     check.replaceSeq,
-    check.originalData,
+    check.placeholderData,
+    check.originalContent,
     check.record.replacedTokens,
   );
   let seqs: readonly { seq: number }[];

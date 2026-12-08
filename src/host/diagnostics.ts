@@ -23,6 +23,7 @@ export type SkipReason =
   | "ledger-refusing"
   | "breaker-tripped"
   | "session-unknown"
+  | "gate-cancelled"
   | "error";
 
 /** 跳过原因的中文说明（面板与诊断共用）。 */
@@ -37,6 +38,7 @@ export const SKIP_LABELS: Readonly<Record<SkipReason, string>> = Object.freeze({
   "ledger-refusing": "账本不可写，拒绝压缩（transcript 未被触碰）",
   "breaker-tripped": "连续两次预校验失败，已停用本会话压缩",
   "session-unknown": "启动对账发现日志不可查，已停用本会话压缩",
+  "gate-cancelled": "survivor gate 取消：会失去最后一份活副本（不写）",
   error: "执行时抛错（已捕获，未冒泡）",
 });
 

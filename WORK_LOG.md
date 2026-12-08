@@ -210,6 +210,11 @@
 - **`Stock.Config` 的 `volatileForm` 是 `undefined`**：宿主原版的 11 个字段全部非 volatile。所以 `static Config = Schema ?? Stock?.Config` 一旦降级，`describe()` 会**整份跳过**（`if (form === undefined) return []`），插件页连配置区块都不会有。这印证了"schema 加载失败必须 warn"的必要性。
 - **`dsh web` 隔离验证的做法**：`DSH_HOME=<repo>/.tmp/verify-home dsh --profile web --no-open`；插件写进 `profiles/web/cordis.patch.yml`（**顶层 YAML 数组**）；软链工作区到 `.tmp/verify-home/profiles/web/node_modules/dsh-compact-cat`；端口被占时用 `--patch` 覆盖 `webserver` 的 `host`+`port`（只给 `port` 会报 `$.host missing required value`）。取页面要带 token 且 `curl -L -c/-b` 跟随 303 保留 cookie。
 
+## 项目级 skill
+
+- **`.agents/skills/dsh-web-verify/SKILL.md`**：`dsh web` 隔离验证的完整流程（准备环境、端口冲突、读诊断、无浏览器验证注册序列、临时 `settings-probe` 路由、收尾清理），以及本项目踩过的 9 个坑的对照表（症状 → 根因）。改宿主接线或排查"界面没反应"时先读它，不要重新踩一遍。
+- **离线验证**（不起实例）也在里面：`ELECTRON_RUN_AS_NODE=1` 下可直接 import 安装包 ASAR 里的宿主包，用真实的 `Session` / V4 校验器跑。
+
 ## 门禁
 
 最近一次实测（2026-12-07，退化路径逐项跑通；`pnpm check` 因改 `package.json` 触发 pnpm 非 TTY 自检失败）：
@@ -220,3 +225,108 @@
 | 静态检查 | `./node_modules/.bin/vp lint`   | 0 警告 0 错误（108 文件）|
 | 测试     | `./node_modules/.bin/vp test`   | 43 文件 522 项通过      |
 | 构建     | `./node_modules/.bin/vp pack`   | 宿主 + 客户端构建成功   |
+
+## 二期 M6：后续策略 + survivor gate（2026-12-08）
+
+- **identity 三类**：`content-hash`（重复副本、重读）、`path`（`read/stale` 的旧版本）、`call-signature`（同一次搜索）。gate 只在**同 identity 类内**判幸存者。
+- **路径用"拼写交集"而非归一化**（沿用 CREMATOR）：`a/./b` 与 `a/b` 算不同路径。归一化会把两个不同文件当同一份，删错内容。
+- **survivor gate 两条取消规则**：① 同 identity 类内没有活副本留下；② 指定的幸存者本身也在本计划里被删。**只取消、不修补**——原判定不被改写成 keep。
+- **`gate-cancelled` 是独立终态**：不进 `defer` 统计、不进任何后续裁决。否则会与裁决兜底形成活锁（取消 → 兜底 → 又想删 → 又取消）。
+- **gate 必须在 `maxEditsPerPass` 截断之后跑**：截断可能把某内容的幸存者截掉，截断前跑会放过这种情况。被截断的破坏性决策**不进结果**——调用方拿到 `kept` 就会执行，把 drop 带出去等于让它删掉本轮不该删的内容。
+- **未命中策略的候选也要喂给 gate**（作为 keep）：它们是同 identity 内的活副本。只喂 `decided` 会让 gate 以为整类内容都要被删，把全部取消——白跑一遍还多写几条诊断。这是实现中最容易漏的一步。
+- **`read/reread` 只处理"恰好两份相同内容"里的旧份**：三份以上交给 `read/duplicate`（保留最早一份）。否则 reread 会与 duplicate 抢幸存者，结果同 identity 内没有活副本，gate 全部取消。
+- **`read/stale` 声明 `exemptFromGate`**：旧版本按设计丢弃。不豁免的话 gate 会因为"同 path 类内没有活副本"取消它（新版在保留窗口里、根本不是候选，gate 看不到）。
+- **`grep/miss` 的空结果是"未命中"的强信号**：`textOf` 会过滤掉空串块，所以判据里不能先判 `text.length === 0 → 不适用`（第一版就是这么写的，空结果反而永不命中）。
+- **`grep/miss` 用结构化判据**：空结果或宿主明确的无匹配标记。不靠关键词——"no match" 这类词在正常输出里也常见。
+- **评分器反例已内置**：故意去掉 identity 时 gate 会"保守放行"（不做跨规则判断），测试固定了这个行为差异，说明为什么编排必须带上 identity。
+- **反向验证**：去掉 gate 的取消规则 + 不喂活副本 → 6 个测试变红，恢复后 575 项全绿。
+- **M6 的策略与 gate 全部是纯函数，未接执行器**：`drop` / `seal` 的判定与 gate 取消逻辑已测透，但执行器接线留到活宿主验证过 M2/M5 之后再做——M6 是第一次真正删内容，不宜与尚未验证的写入逻辑叠在一起。
+
+## 二期 M5 真实宿主验证（2026-12-08）
+
+用 `dsh web` 隔离实例 + 真实宿主包离线跑通 M2/M3/M5 的写入链路（脚本在 `.tmp/m0/`）。
+
+- **隔离实例确认新代码已加载**：`session-diag` 路由注册成功（M4 产物），客户端包在模块清单里。
+- **真实 `session.append` 接受我们的批量入参**：8 个候选 → 7 条 placeholder → 14 条入参（每对 prune+replace），写入 seq 246–259，`contentGeneration` 1 → 8，**重载校验通过**。
+- **`recall` 全链路正常**：state `ok`、含不可信围栏、原文哈希一致、篡改后 `mismatch`。
+- **踩到一个真实 bug：恢复时 data 来源错了。** `restoreInputs` 传的是**原事件**的 data，宿主直接拒：`tool/result surface replacement may change only content`。
+  - 根因：占位节点与原事件的 data **除 content 外还有差异**（`step` 1 vs 8、`toolCallId`、`message.id`）。宿主的 replace 契约要求除 `message.content` 外 data 深度相等，所以必须用**占位节点自己**的 data。
+  - 修：`checkRestore` 新增读占位节点 data（`placeholderData`），`restoreInputs` 改为 `{ ...placeholderData, message: { ...message, content: originalContent } }`。预检新增"占位节点没有 data ⇒ 拒绝"。
+  - 这条 bug 在 576 项单测里**测不出来**：测试夹具的占位节点与原事件 data 相同。真实宿主一跑就暴露。
+- **修后恢复全通**：marker turn（`agent/inbox/spliced` → `turn/start` → pre-step 写入 → `turn/end{blocked}`）后重载校验通过，恢复内容与原文逐字节一致。
+- **隔离实例的局限**：没有 LLM 凭据，产生不了真实 agent 轮次，所以 `agent/turn-stopping` 的派发链、`ctx.tools.register` 的 header churn 仍未验证。触发层与执行器的**产出**已验证可被宿主接受，但**触发时机**未验证。
+
+## 跨候选策略接执行器（2026-12-08）
+
+- **`drop` / `seal` 也必须走 replace 写入**：宿主没有"删除 surface 节点"的操作（`assertToolResultRewrite` 只允许改 `message.content`）。所以墓碑（`drop`）与封存（`seal`）都是"把内容换成一段极短的说明"，原文仍在日志里、`recall` 能取回。写入协议与 `placeholder` 完全相同（prune + replace 相邻），区别只在 content 与账本动作。
+- **原文 token 必须用宿主计量，不能用 `estimate` 重算**：第一版让 `toPlannedEdits` 用同一个 `estimate` 算原文与占位，两者恒等 ⇒ "占位是否更小"退化成恒等比较，所有编辑被滤掉。现在原文走 `measure().nodes[].heuristicTokens`（`originalTokensOf`），只有替换内容才 `estimate`。
+- **gate 必须看到保留窗口内的活副本**：`planWithGate` 只喂候选时，gate 以为"整类内容都要被删"会把全部取消——保留窗口里那份明明还在模型可见上下文里。新增 `liveCopies` 参数由调用方提供（触发层从 surface 里取非候选节点）。
+- **gate 取消项不能再走单候选策略**：取消是**终态**。第一版只把 `built.edits` 记进 `crossDecided`，被取消的候选转身又被 `bash/placeholder` 压一次——"只取消、不修补"变成了"取消后换个方式删"。现在取消项也进 `crossDecided`。
+- **单候选与跨候选策略互斥**：一条候选只由一个策略处理，避免 `placeholder` 与 `drop` 打架（同一节点出现两次会让 guard 第 1 项拒绝整批）。
+- **账本动作按批记**：混批时按"有删除类"记（`drop` 优先于 `seal`），避免账本把墓碑记成占位（恢复时行为会不同）。
+- **文件按职责命名，不按里程碑编号**：`m6.ts` → `cross-candidate.ts`（共同特征是"要看别的候选"）、`m6-run.ts` → `gated-plan.ts`（"出计划 + 过 gate"）、`runM6` → `planWithGate`、`M6_POLICIES` → `CROSS_CANDIDATE_POLICIES`。注释里指向实测来源的代号（`M0 实测` 等）保留——那是"结论从哪来"的线索。
+- **反向验证**：让 gate 取消项又走单候选 + gate 看不到活副本 → 3 个测试变红，恢复后 602 项全绿。
+
+## 策略 tab 拆两块（2026-12-08）
+
+- **面板只能显示"已命中的那条"是不够的**：用户问"为什么这条没被压"时，需要的答案是"这个工具还可能被哪些规则处理"。所以策略 tab 现在明确分成两块：**本条命中的策略**（事实）与**该工具可能应用的策略**（按优先级排列的可能集合）。
+- **两块必须各有标题，不能靠字段顺序区分**：未压缩条目里两块都只有策略 id，平铺成同一个 `dl` 时用户分不清哪个是事实、哪个是可能。
+- **`tools` 元数据是 `applies()` 的可见投影，只放宽语义不改写判定**：`applies()` 仍是唯一权威（`bash/placeholder` 还看 token），`tools` 只声明"可能对该工具命中"。这一致性由 `tests/policy/catalog.test.ts` 用真实候选跑 `applies()` 校验——改工具却忘改 `tools` 时面板会说谎，这是唯一的防线。
+- **未知工具返回空清单而不是全表**：`policiesForTool(catalog, undefined)` 回 `[]`，面板另给"没有工具名，无法判定"。"顺手兜底成全表"会把"全部策略"冒充成"该工具的适用策略"（反向验证已固定：改成就返回全表 → 1 项变红）。
+- **"读不到清单"与"没有适用策略"必须两种文案**：前者是路由没就绪（会重试），后者是真没有。合并成一句会把暂态故障说成结论。
+- **策略表只在宿主侧定义一份**：`/api/compact-cat/policies` 回目录，客户端只做运行时校验（`policies.ts`），不复制策略清单。复制会漂移（`Decision` 已在 M2/M4 漂移过两次）。
+- **目录不能直接 import `cross-candidate.ts`**：`catalog.ts` 是纯函数层，跨候选表由调用方注入（宿主路由静态 import、客户端不 import），避免把 `identity` / `survivor-gate` 拖进客户端包。
+- **`cross` 与 `gated` 是两个维度**：`read/stale` 跨候选但豁免 survivor gate（旧版本按设计丢弃），所以不能用一个布尔表示。
+- **目录按需取、成功后缓存整表**：只在「策略」tab 打开时拉一次（与原文一致），静态数据换条目不必重取；失败保持 `undefined`，下次打开 tab 重试。
+- **反向验证**：未知工具回全表 → 1 项变红；把 `bash` 的工具声明改成误含 `grep` → 目录一致性 1 项变红；把 `grep/miss` 的 `glob` 去掉 → 覆盖 1 项变红。恢复后 642 项全绿。
+
+## 策略判定的说明文案（2026-12-08）
+
+- **投影层的 defer 理由不能再写"一期未启用压缩"**：二期触发层已经会在 `agent/turn-stopping` 里真的写 replace，这句话会显示在面板的「本条命中的策略」里，等于告诉用户"插件没在压"——与他实际看到的结构（`compactionEnabled` 已开启、诊断有 pass 记录）自相矛盾。
+- **投影层挂 defer 的原因是"纯函数不跑策略表"**，不是"没有压缩"：策略要看完整候选集合与 survivor gate，那是触发层的职责；投影被每轮轮询调用，跑策略会让列表显示与统计分叉（`deferStat` 依赖同一批判定）。
+- **分工要说清楚**：真实处理结果由 `fate`（从 `surfaceOp` 归并出的压缩事实）表达，不是由 `policy` 表达。文案现在按这个分工写，并指向同 tab 的两处答案（处理结果 / 下方清单）。
+- **加了字面量守卫**：`tests/policy/decision-parity.test.ts` 断言理由里不含"一期""未启用"——这类过时描述最容易在重构后偷偷复活（反向验证：改回旧文案 → 1 项变红）。
+- `detail.noDecision`（非工具调用条目）也改掉"不参与策略判定"的肯定式说法，改成点明"只有工具调用与子调用参与判定"，避免与"未覆盖候选"统计混淆。
+
+## 会话损坏：写入漂到轮次之外（2026-12-08）
+
+- **现象**：某会话重载报 `SessionFormatError: tool/result is outside an open turn`，整个会话打不开。
+- **根因**：`agent/turn-stopping` 里写的是 `void runPass(...)`，**没有 await**。`turn-stopping` 之后紧接着就是 `turn/end`，异步 pass 常在那之后才真正 append ⇒ `tool/result`(replace) 落在已关闭的轮次外。实测损坏一次真实会话（seq 138–141：两条 prune + 两条 replace）。
+- **修复**：监听器改 `async` 并 `await runPass(...)`。cordis 的 `serial` 会 `await` 每个监听器（`lib/index.js` `serial()`），所以 `async` + `await` 是宿主认可的写法；返回值仍必须是 `undefined`，否则 serial 提前 bail。
+- **教训**：`turn-stopping` 的"轮次仍打开"是**时间窗口**，不是静态前提。任何在监听器里启动又不等它的异步写入，都可能漂到窗口外。这类 bug 单测测不出来——只有把 `append` 卡住观察监听器是否已返回才暴露。
+- **回归守卫**：`tests/host/wiring.test.ts` 用可控 promise 卡住 `append`，断言 `append` 已被调用时监听器**仍未返回**。反向验证：改回 `void` → 该测试立刻变红。
+- **另一个坑**：`PLUGIN_DEFAULTS.compactionEnabled` 默认 `false`，接线测试必须显式打开，否则 pass 直接返回 `disabled`、什么都不写，测试会"假绿"（现象是断言永远等不到 append）。
+- **数据修复**：损坏会话备份为 `session.v4.jsonl.zstd.bak-*`，删除 seq 138–141 四条坏事件后重建。代价是 seq 43/52 两条旧 bash 输出恢复为未压缩原文（约 6.8k token）。
+- **门禁**：`tsc --noEmit` 通过；`vp lint` 0 警告 0 错误（122 文件）；`vp test` **49 文件 / 645 项通过**；`vp pack` 宿主与客户端构建成功。
+
+## 审查这一批未提交改动：10 个真 bug（2026-12-08）
+
+一整轮聚焦高风险链路的审查（跨候选策略 → 执行器、survivor gate、turn-stopping、恢复契约、诊断回传）。门禁当时全绿（645 项），但下面每一条都是**测试看不见**或**测试自己写错了**的问题。
+
+- **`tools` 只是元数据，`applies()` 必须自己查工具名**。`read/duplicate`、`read/reread`、`bash/placeholder` 三条都在 `applies()` 里漏了工具判定，只有 `read/stale` 与 `grep/miss` 查了。后果不是"少压"，是**压错**：两条内容相同的 `bash` 输出会被当成"重复的 read"删成墓碑；`read` 的大输出会被按 bash 口径压成占位（占位正文还写着"bash 输出"）。
+  - 为什么没被发现：`catalog.test.ts` 的一致性测试只跑 `POLICIES`（单候选表），跨候选表整个没进循环；而单候选表那一条只验"声明的工具能命中"，不验"未声明的工具不命中"——单向断言对漏判毫无防备。
+  - 修法：三条策略各加工具守卫；一致性测试改成**两条表 × 双向**（声明⇒有样本命中、未声明⇒必不命中），并把 `read/duplicate`/`read/reread` 的样本按策略定制（它们的前提是"存在另一份同内容"，共用样本测不出说谎）。
+- **`pathWrittenAfter` 在生产里没有任何提供者**。`trigger.ts` 只把它声明成可选依赖，`buildDeps()` 从没实现；所以 `read/stale` 自始至终是死策略，而集成测试的 CONFIG 又显式 `crossCandidate: false`，更看不出来。
+  - 修法：新增 `policy/write-index.ts`（纯函数），一次扫描事件建 `path → 成功写入 seq` 索引，触发层在 `deps` 缺省时自己建。策略层不该解析调用序列，判定仍是纯函数。
+  - **写入工具名录来自宿主实测**，不是猜的：解包 `app.asar` 后从 `@deepseek-ai/dsh-tool-fs` 读到 `read` / `write` / `edit` / `apply_patch` / `read_image`，从 `dsh-tool-str-replace-editor` 读到 `str_replace_editor`，从 `dsh-tool-fs-search` 读到 `grep` / `glob`。白名单而非黑名单：宁可漏判（不压旧读取）也不误判（压掉唯一副本）。
+  - 失败写入**不算**写入（没改文件，拿它当"已更新"会让模型丢掉唯一的旧版本）；无结果的写入（还在飞/被中断）同样不算。
+- **`maxEditsPerPass` 对单候选路径完全失效**。跨候选表有截断，单候选循环把候选全塞进一批；guard 第 10 项看到超限就**整批拒绝**，于是这种会话每一轮都是 `guard-rejected`，连续两次触发 breaker 停用压缩——表现是"开了压缩，一片安静"。
+  - 修法：单候选也按 `maxEditsPerPass - 已用额度` 截断，且**尾部优先**（靠后的结果模型刚用过，更有用）。额度充足时截断不改变任何行为。
+- **`liveCopies` 零测试，而它决定"删不删"**。`planWithGate` 缺 `liveCopies` 会把同 identity 的删除类决策**全部取消**；`trigger.ts` 的实现在保留窗口内取活副本，但没有测试锁住。原来那条 `gate-cancelled` 测试自己也写着"这里没有 gate 取消；断言诊断通道可用"——空断言。
+  - 修法：补两条真测试（有活副本⇒至少删一条；两条同内容且无活副本⇒gate 取消两条），再补一条 `read/stale` 端到端命中。
+- **跨候选上下文伪造了 `handle` / `tool` / `tokens`**。`planWithGate` 只收一份 context，于是调用方塞了 `makeHandle(sessionId, 0)`、`tool: "tool"`、`tokens: 0`；`read/stale.decide()` 用它们构造占位，写出来的占位句柄指向 seq 0、声称"压缩前 0 token"，面板上看着像真值。
+  - 修法：类型上拆开。新增 `PassContext`（每 pass 共享：`placeholderOf` / `all` / `pathWrittenAfter`），`PolicyContext extends PassContext` 再加每候选字段；`planWithGate` 改收 `handleOf` / `tokensOf`，按每条候选现算。**把全局值当某条候选的值这种错误，现在写不出来**。
+- **恢复链路四个模块各自有测试，但没有一环断言它们接在一起**。`createRestoreRoute` 与 `requestRestore` 只有测试调用，`entry.ts` 的路由清单里没有写路由，`TrajectoryView` 从不传 `onRestore`——按钮永远不渲染。
+  - 修法：`routes.ts` 新增 `installWriteRoute`（写路由不能走只读围栏：那条对非 GET/HEAD 直接 405）；`wiring.ts` 的 `TriggerHandle` 新增 `startMarkerTurn`；`entry.ts` 注册写路由并把 `markerTurn` 接进去；`TrajectoryView` → `DetailBody` → `PolicyPanel` 传 `onRestore`。
+  - 仍待真实宿主验证：我只能在隔离实例里跑注册序列，产生不了真实 agent 轮次，所以 marker 轮次的**实际写入**还没有活体验证。
+- **`session-diag` 把"没装"显示成"阈值 0"**。触发层缺失时宿主回传全 0 兜底值，面板照实显示 `minTokens=0`——看起来像用户把阈值配成了 0。
+  - 修法：新增必填字段 `installed`；`enabled=true && installed=false` 走独立文案 `diag.notInstalled`，不显示阈值。
+- **`POLICIES_PATH` 定义了三份**（`catalog.ts` / `policies-route.ts` / `client/policies.ts`）。这正是"策略清单只定义一份"要防的漂移，只是从策略表漂到了路径常量。收敛到 `policy/catalog.ts`（客户端与宿主都可依赖的纯函数层）。
+- **`grep/miss` 把 `glob` 也描述成"搜索…没有命中"**。两种工具语义不同，封存文本分开写（"按模式…没有匹配到文件"）。
+- **`identity.ts` 与 `survivor-gate.ts` 含真 NUL 字节**（`` `${kind}\x00${key}` `` 当 map key）。功能正确，但 `file(1)` 判成 data、`read` 与编辑器拒绝按文本读取，整条工具链退化。改用 `JSON.stringify([...])` 做 key。
+- **其它**：`cross-candidate.ts` 与 `identity.ts` 各有一份逐字相同的 `parseArgs` → 合并到 `policy/args.ts`；`grepMiss.decide()` 重复解析两次参数 → 一次；`gateReason` 无生产调用 → 改成 `cancelledReason` 并让 `trigger.ts` 真正用上。
+
+**反向验证（每条都跑过）**：去掉 `read/duplicate` 的工具守卫 → 1 项变红；去掉写入索引的失败判定 → 1 项变红；去掉单候选截断 → 2 项变红；恢复后 684 项全绿。
+
+**门禁**：`tsc --noEmit` 通过；`vp lint` 0 警告 0 错误（126 文件）；`vp test` **51 文件 / 684 项通过**；`vp pack` 宿主与客户端构建成功。
+
